@@ -35,6 +35,17 @@ void sbv_computer_set_os_service_pack  (SbvComputer *self, const char *sp);
 void sbv_computer_set_enabled          (SbvComputer *self, gboolean enabled);
 void sbv_computer_set_uac              (SbvComputer *self, gint64 uac);
 void sbv_computer_set_pwd_last_set     (SbvComputer *self, gint64 val);
+
+/* lastLogonTimestamp and whenCreated as FILETIMEs; 0 when unknown. */
+gint64 sbv_computer_get_last_logon     (SbvComputer *self);
+void   sbv_computer_set_last_logon     (SbvComputer *self, gint64 ft);
+gint64 sbv_computer_get_created        (SbvComputer *self);
+void   sbv_computer_set_created        (SbvComputer *self, gint64 ft);
+
+/* Whether dNSHostName has an A or AAAA record in an AD-integrated zone:
+ * 1 yes, 0 no (or no dNSHostName), -1 not checked. */
+gint   sbv_computer_get_dns_registered (SbvComputer *self);
+void   sbv_computer_set_dns_registered (SbvComputer *self, gint state);
 /* Takes ownership of a NULL-terminated array of strings */
 void sbv_computer_set_spn              (SbvComputer *self, char **spns);
 

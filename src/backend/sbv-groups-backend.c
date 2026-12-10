@@ -1,4 +1,5 @@
 #include "sbv-groups-backend.h"
+#include "../model/sbv-attr-format.h"
 #include "../model/sbv-idmap-record.h"
 #include "../sbv-error.h"
 #include "sbv-dn.h"
@@ -141,9 +142,8 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
             int cnt = ldap_count_values_len (av);
             char **sv = g_new0 (char *, cnt + 1);
             for (int j = 0; j < cnt; j++) {
-              sv[j] = g_utf8_validate (av[j]->bv_val, (gssize) av[j]->bv_len, NULL)
-                ? g_strndup (av[j]->bv_val, av[j]->bv_len)
-                : g_strdup_printf ("<binary %zu bytes>", av[j]->bv_len);
+              sv[j] = sbv_attr_value_text (aname, (const guint8 *) av[j]->bv_val,
+                                  av[j]->bv_len);
             }
             g_hash_table_insert (raw, g_strdup (aname), sv);
             ldap_value_free_len (av);
@@ -710,6 +710,244 @@ gboolean
 sbv_groups_delete_finish (SbvConnection *conn,
                            GAsyncResult  *result,
                            GError       **error)
+{
+  (void) conn;
+  return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+/* ── Primary group ──────────────────────────────────────────────────────── */
+
+/* Reads the first value of the binary attribute `attr` on `dn`. Returns
+ * NULL when it can't. Caller holds the LDAP lock and frees the result. */
+static GBytes *
+read_binary_attr (LDAP *ld, const char *dn, const char *attr)
+{
+  char          *attrs[] = { (char *) attr, NULL };
+  struct timeval tv      = { 30, 0 };
+  LDAPMessage   *result  = NULL;
+  GBytes        *out     = NULL;
+
+  int rc = ldap_search_ext_s (ld, dn, LDAP_SCOPE_BASE, "(objectClass=*)",
+                               attrs, 0, NULL, NULL, &tv, 1, &result);
+  if (rc == LDAP_SUCCESS) {
+    LDAPMessage    *entry = ldap_first_entry (ld, result);
+    struct berval **bv    = entry ? ldap_get_values_len (ld, entry, attr) : NULL;
+    if (bv && bv[0]) out = g_bytes_new (bv[0]->bv_val, bv[0]->bv_len);
+    ldap_value_free_len (bv);
+  }
+  if (result) ldap_msgfree (result);
+  return out;
+}
+
+/* Reads one string attribute from a search entry. Caller frees. */
+static char *
+entry_string (LDAP *ld, LDAPMessage *entry, const char *attr)
+{
+  struct berval **bv  = ldap_get_values_len (ld, entry, attr);
+  char           *out = (bv && bv[0]) ? g_strndup (bv[0]->bv_val, bv[0]->bv_len) : NULL;
+  ldap_value_free_len (bv);
+  return out;
+}
+
+char *
+sbv_groups_dn_for_rid_locked (LDAP *ld, const char *base, guint32 rid)
+{
+  GBytes *domain_sid = read_binary_attr (ld, base, "objectSid");
+  if (!domain_sid) return NULL;
+
+  gsize         len     = 0, sid_len = 0;
+  const guint8 *d       = g_bytes_get_data (domain_sid, &len);
+  guint8       *sid     = sbv_sid_append_rid (d, len, rid, &sid_len);
+  g_bytes_unref (domain_sid);
+  if (!sid) return NULL;
+
+  char *escaped = sbv_ldap_filter_escape_binary (sid, sid_len);
+  char *filter  = g_strdup_printf ("(&(objectClass=group)(objectSid=%s))", escaped);
+  char *attrs[] = { (char *) "1.1", NULL };
+  struct timeval tv = { 30, 0 };
+  LDAPMessage *result = NULL;
+  char        *dn     = NULL;
+
+  int rc = ldap_search_ext_s (ld, base, LDAP_SCOPE_SUBTREE, filter, attrs, 0,
+                               NULL, NULL, &tv, 1, &result);
+  LDAPMessage *entry = (rc == LDAP_SUCCESS) ? ldap_first_entry (ld, result) : NULL;
+  if (entry) {
+    char *raw = ldap_get_dn (ld, entry);
+    dn = g_strdup (raw);
+    ldap_memfree (raw);
+  }
+  if (result) ldap_msgfree (result);
+  g_free (filter);
+  g_free (escaped);
+  g_free (sid);
+  return dn;
+}
+
+/* Runs on a GTask worker thread: finds the group by RID, then reads its
+ * names. */
+static void
+lookup_rid_thread (GTask *task, gpointer source, gpointer task_data,
+                   GCancellable *cancellable)
+{
+  SbvConnection *conn = SBV_CONNECTION (source);
+  guint32        rid  = GPOINTER_TO_UINT (task_data);
+  (void) cancellable;
+
+  LDAP *ld = sbv_connection_acquire_ldap (conn);
+  if (!ld) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_CONNECTION, "Not connected");
+    return;
+  }
+
+  char     *dn    = sbv_groups_dn_for_rid_locked (ld, sbv_connection_get_base_dn (conn), rid);
+  SbvGroup *group = NULL;
+  if (dn) {
+    char *attrs[] = { (char *) "cn", (char *) "sAMAccountName", NULL };
+    struct timeval tv = { 30, 0 };
+    LDAPMessage *result = NULL;
+    int rc = ldap_search_ext_s (ld, dn, LDAP_SCOPE_BASE, "(objectClass=*)", attrs,
+                                 0, NULL, NULL, &tv, 1, &result);
+    LDAPMessage *entry = (rc == LDAP_SUCCESS) ? ldap_first_entry (ld, result) : NULL;
+    if (entry) {
+      char *cn  = entry_string (ld, entry, "cn");
+      char *sam = entry_string (ld, entry, "sAMAccountName");
+      group = sbv_group_new ();
+      sbv_group_set_dn (group, dn);
+      sbv_group_set_display_name (group, cn ? cn : sam);
+      sbv_group_set_sam (group, sam);
+      sbv_group_set_rid (group, rid);
+      g_free (cn);
+      g_free (sam);
+    }
+    if (result) ldap_msgfree (result);
+  }
+  sbv_connection_release_ldap (conn);
+  g_free (dn);
+
+  if (group)
+    g_task_return_pointer (task, group, g_object_unref);
+  else
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_LDAP,
+                             "No group has RID %u", rid);
+}
+
+void
+sbv_groups_lookup_rid_async (SbvConnection       *conn,
+                             gint64               rid,
+                             GCancellable        *cancellable,
+                             GAsyncReadyCallback  callback,
+                             gpointer             user_data)
+{
+  GTask *task = g_task_new (conn, cancellable, callback, user_data);
+  g_task_set_task_data (task, GUINT_TO_POINTER ((guint32) rid), NULL);
+  g_task_run_in_thread (task, lookup_rid_thread);
+  g_object_unref (task);
+}
+
+SbvGroup *
+sbv_groups_lookup_rid_finish (SbvConnection *conn,
+                              GAsyncResult  *result,
+                              GError       **error)
+{
+  (void) conn;
+  return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+/* Runs on a GTask worker thread: reads the group's RID from its objectSid
+ * and writes it to the object's primaryGroupID. */
+static void
+set_primary_thread (GTask *task, gpointer source, gpointer task_data,
+                    GCancellable *cancellable)
+{
+  SbvConnection *conn = SBV_CONNECTION (source);
+  MemberData    *d    = task_data;   /* group_dn and member_dn reused */
+  (void) cancellable;
+
+  LDAP *ld = sbv_connection_acquire_ldap (conn);
+  if (!ld) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_CONNECTION, "Not connected");
+    return;
+  }
+
+  /* Samba accepts any group here, but Windows only allows global or
+   * universal security groups. Check first so both behave the same. */
+  GBytes *type_bytes = read_binary_attr (ld, d->group_dn, "groupType");
+  gint64  type       = 0;
+  if (type_bytes) {
+    char *t = g_strndup (g_bytes_get_data (type_bytes, NULL), g_bytes_get_size (type_bytes));
+    type = g_ascii_strtoll (t, NULL, 10);
+    g_free (t);
+    g_bytes_unref (type_bytes);
+  }
+  gboolean security = (type & 0x80000000) != 0;
+  gboolean scope_ok = (type & 0x2) || (type & 0x8);   /* global or universal */
+  if (!security || !scope_ok) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_LDAP,
+                             "Only a global or universal security group can be "
+                             "a primary group.");
+    return;
+  }
+
+  GBytes *sid = read_binary_attr (ld, d->group_dn, "objectSid");
+  gint64  rid = -1;
+  if (sid) {
+    gsize len = 0;
+    const guint8 *p = g_bytes_get_data (sid, &len);
+    rid = sbv_sid_rid (p, len);
+    g_bytes_unref (sid);
+  }
+  if (rid < 0) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_LDAP,
+                             "Couldn't read the group's SID");
+    return;
+  }
+
+  char    *rid_text = g_strdup_printf ("%" G_GINT64_FORMAT, rid);
+  char    *vals[]   = { rid_text, NULL };
+  LDAPMod  mod      = { LDAP_MOD_REPLACE, (char *) "primaryGroupID",
+                        { .modv_strvals = vals } };
+  LDAPMod *mods[]   = { &mod, NULL };
+  int rc = ldap_modify_ext_s (ld, d->member_dn, mods, NULL, NULL);
+  sbv_connection_release_ldap (conn);
+  g_free (rid_text);
+
+  if (rc == LDAP_UNWILLING_TO_PERFORM || rc == LDAP_CONSTRAINT_VIOLATION)
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_LDAP,
+                             "The DC refused. The account must already be a "
+                             "member of the group.");
+  else if (rc != LDAP_SUCCESS)
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_LDAP,
+                             "Modify failed: %s", ldap_err2string (rc));
+  else
+    g_task_return_boolean (task, TRUE);
+}
+
+void
+sbv_groups_set_primary_async (SbvConnection       *conn,
+                              const char          *object_dn,
+                              const char          *group_dn,
+                              GCancellable        *cancellable,
+                              GAsyncReadyCallback  callback,
+                              gpointer             user_data)
+{
+  MemberData *d = g_new0 (MemberData, 1);
+  d->group_dn   = g_strdup (group_dn);
+  d->member_dn  = g_strdup (object_dn);
+
+  GTask *task = g_task_new (conn, cancellable, callback, user_data);
+  g_task_set_task_data (task, d, (GDestroyNotify) member_data_free);
+  g_task_run_in_thread (task, set_primary_thread);
+  g_object_unref (task);
+}
+
+gboolean
+sbv_groups_set_primary_finish (SbvConnection *conn,
+                               GAsyncResult  *result,
+                               GError       **error)
 {
   (void) conn;
   return g_task_propagate_boolean (G_TASK (result), error);

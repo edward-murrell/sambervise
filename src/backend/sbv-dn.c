@@ -218,3 +218,12 @@ sbv_ldap_filter_escape (const char *value)
   }
   return g_string_free (out, FALSE);
 }
+
+char *
+sbv_ldap_filter_escape_binary (const guint8 *data, gsize len)
+{
+  GString *out = g_string_sized_new (len * 3);
+  for (gsize i = 0; i < len; i++)
+    g_string_append_printf (out, "\\%02x", data[i]);
+  return g_string_free (out, FALSE);
+}

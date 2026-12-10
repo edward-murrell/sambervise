@@ -14,6 +14,9 @@ struct _SbvComputer {
   gboolean enabled;
   gint64   uac;
   gint64   pwd_last_set;
+  gint64   last_logon;       /* lastLogonTimestamp, 0 = never */
+  gint64   created;          /* whenCreated as FILETIME, 0 = unknown */
+  gint     dns_registered;   /* 1, 0, or -1 when not checked */
   char   **spn;          /* GStrv of servicePrincipalName values, owned */
   char   **member_of;    /* memberOf DNs, owned */
   gint     primary_group_id; /* RID; -1 = not set */
@@ -51,6 +54,7 @@ sbv_computer_init (SbvComputer *self)
 {
   self->enabled          = TRUE;
   self->primary_group_id = -1;
+  self->dns_registered   = -1;
 }
 
 SbvComputer *
@@ -95,6 +99,12 @@ void sbv_computer_set_os_service_pack (SbvComputer *self, const char *v) { g_fre
 void sbv_computer_set_enabled         (SbvComputer *self, gboolean v)    { self->enabled      = v; }
 void sbv_computer_set_uac             (SbvComputer *self, gint64 v)      { self->uac          = v; }
 void sbv_computer_set_pwd_last_set    (SbvComputer *self, gint64 v)      { self->pwd_last_set = v; }
+gint64 sbv_computer_get_last_logon     (SbvComputer *self)            { return self->last_logon; }
+void   sbv_computer_set_last_logon     (SbvComputer *self, gint64 ft) { self->last_logon = ft; }
+gint64 sbv_computer_get_created        (SbvComputer *self)            { return self->created; }
+void   sbv_computer_set_created        (SbvComputer *self, gint64 ft) { self->created = ft; }
+gint   sbv_computer_get_dns_registered (SbvComputer *self)            { return self->dns_registered; }
+void   sbv_computer_set_dns_registered (SbvComputer *self, gint state) { self->dns_registered = state; }
 
 void
 sbv_computer_set_spn (SbvComputer *self, char **spns)

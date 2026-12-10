@@ -1,4 +1,5 @@
 #include "sbv-bulk-ui.h"
+#include "sbv-message-dialog.h"
 #include "sbv-window.h"
 #include "../backend/sbv-dn.h"
 
@@ -61,7 +62,7 @@ sbv_bulk_ui_confirm (GtkWidget          *from,
                      gpointer            user_data)
 {
   char      *body = sbv_bulk_ui_preview (names, PREVIEW_MAX);
-  GtkWidget *dlg  = adw_message_dialog_new (parent_window (from), heading, body);
+  GtkWidget *dlg  = sbv_message_dialog_new (parent_window (from), heading, body);
   g_free (body);
 
   adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "cancel", "_Cancel");
@@ -131,7 +132,7 @@ sbv_bulk_ui_ask_password (GtkWidget          *from,
   char *preview = sbv_bulk_ui_preview (names, PREVIEW_MAX);
   char *body    = g_strdup_printf ("%s\n\nEvery account gets the same new password.",
                                    preview);
-  GtkWidget *dlg = adw_message_dialog_new (parent_window (from), heading, body);
+  GtkWidget *dlg = sbv_message_dialog_new (parent_window (from), heading, body);
   g_free (heading);
   g_free (preview);
   g_free (body);
@@ -161,7 +162,7 @@ sbv_bulk_ui_ask_password (GtkWidget          *from,
   gtk_widget_add_css_class (ctx->hint, "error");
   gtk_box_append (GTK_BOX (box), ctx->hint);
 
-  adw_message_dialog_set_extra_child (ADW_MESSAGE_DIALOG (dlg), box);
+  sbv_message_dialog_set_extra_child (dlg, box);
   adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "cancel", "_Cancel");
   adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "accept", "_Reset Passwords");
   adw_message_dialog_set_response_appearance (ADW_MESSAGE_DIALOG (dlg), "accept",
@@ -203,8 +204,8 @@ sbv_bulk_ui_report (GtkWidget *from, const char *done_text, SbvBulkResult *resul
   if (result->failures->len > shown)
     g_string_append_printf (body, "And %u more.\n", result->failures->len - shown);
 
-  GtkWidget *dlg = adw_message_dialog_new (win, heading, NULL);
-  adw_message_dialog_set_body (ADW_MESSAGE_DIALOG (dlg), g_strchomp (body->str));
+  GtkWidget *dlg = sbv_message_dialog_new (win, heading, NULL);
+  sbv_message_dialog_set_body (dlg, g_strchomp (body->str));
   adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "close", "_Close");
   gtk_window_present (GTK_WINDOW (dlg));
   g_free (heading);

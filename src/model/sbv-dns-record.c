@@ -562,6 +562,88 @@ sbv_dns_soa_with_serial (GBytes *raw, guint32 serial)
   return g_bytes_new_take (d, len);
 }
 
+gboolean
+sbv_dns_prop_dword (const guint8 *data, gsize len, guint32 *id, guint32 *value)
+{
+  *id = *value = 0;
+  if (!data || len < 20) return FALSE;
+  guint32 data_len = le32 (data);
+  *id = le32 (data + 16);
+  if (data_len >= 4 && len >= 24) *value = le32 (data + 20);
+  return TRUE;
+}
+
+GBytes *
+sbv_dns_prop_build_dword (guint32 id, guint32 value)
+{
+  /* Header, four data bytes, then the empty name as samba-tool writes it. */
+  guint8 *d = g_malloc0 (28);
+  put_le32 (d, 4);
+  put_le32 (d + 12, 1);
+  put_le32 (d + 16, id);
+  put_le32 (d + 20, value);
+  return g_bytes_new_take (d, 28);
+}
+
+gboolean
+sbv_dns_soa_parse (GBytes *raw, SbvDnsSoa *out)
+{
+  memset (out, 0, sizeof *out);
+  guint32 serial;
+  if (!sbv_dns_soa_serial (raw, &serial)) return FALSE;
+
+  gsize         len = 0;
+  const guint8 *h   = g_bytes_get_data (raw, &len);
+  const guint8 *d   = h + HDR_LEN;
+  gsize         dl  = len - HDR_LEN;
+  gsize         pos = 20;
+  out->mname = read_count_name (d, dl, &pos);
+  out->rname = out->mname ? read_count_name (d, dl, &pos) : NULL;
+  if (!out->rname) {
+    sbv_dns_soa_clear (out);
+    return FALSE;
+  }
+  out->serial  = serial;
+  out->refresh = be32 (d + 4);
+  out->retry   = be32 (d + 8);
+  out->expire  = be32 (d + 12);
+  out->minimum = be32 (d + 16);
+  out->ttl     = be32 (h + 12);
+  return TRUE;
+}
+
+void
+sbv_dns_soa_clear (SbvDnsSoa *soa)
+{
+  g_free (soa->mname);
+  g_free (soa->rname);
+  memset (soa, 0, sizeof *soa);
+}
+
+GBytes *
+sbv_dns_soa_replace (GBytes *old, const SbvDnsSoa *soa)
+{
+  guint32 serial;
+  if (!sbv_dns_soa_serial (old, &serial)) return NULL;
+  if (!sbv_dns_name_valid (soa->mname, FALSE) || !sbv_dns_name_valid (soa->rname, FALSE))
+    return NULL;
+
+  GBytes *fresh = sbv_dns_soa_build (soa->mname, soa->rname, soa->serial,
+                                     soa->refresh, soa->retry, soa->expire,
+                                     soa->minimum, soa->ttl);
+  gsize   flen  = 0;
+  guint8 *f     = g_bytes_unref_to_data (fresh, &flen);
+
+  /* Keep the old header apart from the length, serial and TTL. */
+  const guint8 *o = g_bytes_get_data (old, NULL);
+  f[4] = o[4];
+  f[5] = o[5];
+  f[6] = o[6];
+  f[7] = o[7];
+  memcpy (f + 16, o + 16, 8);
+  return g_bytes_new_take (f, flen);
+}
+
 GBytes *
 sbv_dns_soa_build (const char *mname, const char *rname, guint32 serial,
                    guint32 refresh, guint32 retry, guint32 expire,
@@ -654,4 +736,54 @@ sbv_dns_zone_name_normalise (const char *text, char **error)
     out = g_strdup (t);
   g_free (t);
   return out;
+}
+
+/* Builds the full reverse lookup name for an address, without a trailing
+ * dot. Returns NULL for anything that isn't an IPv4 or IPv6 address. */
+static char *
+reverse_name (const char *address)
+{
+  guint8 b[16];
+  if (inet_pton (AF_INET, address, b) == 1)
+    return g_strdup_printf ("%u.%u.%u.%u.in-addr.arpa", b[3], b[2], b[1], b[0]);
+  if (inet_pton (AF_INET6, address, b) == 1) {
+    GString *s = g_string_new (NULL);
+    for (int i = 15; i >= 0; i--)
+      g_string_append_printf (s, "%x.%x.", b[i] & 0xf, b[i] >> 4);
+    g_string_append (s, "ip6.arpa");
+    return g_string_free (s, FALSE);
+  }
+  return NULL;
+}
+
+gboolean
+sbv_dns_reverse_target (const char *address, const char * const *zones,
+                        char **zone_out, char **name_out)
+{
+  *zone_out = NULL;
+  *name_out = NULL;
+  if (!address || !zones) return FALSE;
+
+  char *stripped = g_strstrip (g_strdup (address));
+  char *full     = reverse_name (stripped);
+  g_free (stripped);
+  if (!full) return FALSE;
+
+  gsize       n    = strlen (full);
+  const char *best = NULL;
+  gsize       best_len = 0;
+  for (guint i = 0; zones[i]; i++) {
+    gsize zl = strlen (zones[i]);
+    if (zl < n && zl > best_len && full[n - zl - 1] == '.' &&
+        g_ascii_strcasecmp (full + n - zl, zones[i]) == 0) {
+      best = zones[i];
+      best_len = zl;
+    }
+  }
+  if (best) {
+    *zone_out = g_strdup (best);
+    *name_out = g_strndup (full, n - best_len - 1);
+  }
+  g_free (full);
+  return best != NULL;
 }

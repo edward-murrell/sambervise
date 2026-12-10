@@ -1,4 +1,6 @@
 #include "sbv-computers-panel.h"
+#include "../model/sbv-attr-format.h"
+#include "sbv-message-dialog.h"
 #include "sbv-move-dialog.h"
 #include "sbv-member-of.h"
 #include "sbv-bulk-ui.h"
@@ -20,6 +22,11 @@ struct _SbvComputersPanel {
   GtkWidget     *search_entry;
   GtkWidget     *add_btn;
   GtkWidget     *disabled_toggle;  /* show only disabled computers */
+  GtkWidget     *inactive_toggle;  /* show only computers with no recent logon */
+  GtkWidget     *nodns_toggle;     /* show only computers without an address record */
+  GtkWidget     *days_spin;        /* days used by the Inactive toggle */
+  GtkWidget     *activity_label;   /* last logon */
+  GtkWidget     *dns_state_label;  /* whether dNSHostName resolves in AD DNS */
   GtkWidget     *list_box;
   GtkWidget     *spinner;
 
@@ -145,8 +152,7 @@ make_computer_row (SbvComputer *computer)
 
 /* ── Filter ─────────────────────────────────────────────────────────────── */
 
-/* Shows a row when it matches the search text and, if the Disabled
- * toggle is pressed, the computer is disabled. */
+/* Shows a row when it matches the search text and every active toggle. */
 static void refresh_bulk_count (SbvComputersPanel *self);
 
 static gboolean
@@ -158,6 +164,16 @@ filter_func (GtkListBoxRow *row, gpointer user_data)
 
   if (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (self->disabled_toggle))
       && sbv_computer_get_enabled (computer))
+    return FALSE;
+  if (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (self->inactive_toggle))) {
+    guint days = (guint) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (self->days_spin));
+    if (!sbv_search_inactive (sbv_computer_get_last_logon (computer),
+                              sbv_computer_get_created (computer),
+                              sbv_filetime_now (), days))
+      return FALSE;
+  }
+  if (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (self->nodns_toggle))
+      && sbv_computer_get_dns_registered (computer) != 0)
     return FALSE;
 
   const char *fields[] = {
@@ -181,7 +197,7 @@ on_search_changed (GtkSearchEntry *entry, gpointer user_data)
   refresh_bulk_count (self);
 }
 
-/* Re-runs the list filter when the Disabled toggle changes. */
+/* Re-runs the list filter when a filter toggle changes. */
 static void
 on_filter_toggled (GtkToggleButton *button, gpointer user_data)
 {
@@ -189,6 +205,57 @@ on_filter_toggled (GtkToggleButton *button, gpointer user_data)
   (void) button;
   gtk_list_box_invalidate_filter (GTK_LIST_BOX (self->list_box));
   refresh_bulk_count (self);
+}
+
+/* Re-runs the list filter when the day count changes. */
+static void
+on_days_changed (GtkSpinButton *spin, gpointer user_data)
+{
+  (void) spin;
+  on_filter_toggled (NULL, user_data);
+}
+
+/* Makes one filter toggle and adds it to `bar`. */
+static GtkWidget *
+add_filter_toggle (SbvComputersPanel *self, GtkWidget *bar,
+                   const char *label, const char *tooltip)
+{
+  GtkWidget *toggle = gtk_toggle_button_new_with_label (label);
+  gtk_widget_set_tooltip_text (toggle, tooltip);
+  g_signal_connect (toggle, "toggled", G_CALLBACK (on_filter_toggled), self);
+  gtk_box_append (GTK_BOX (bar), toggle);
+  return toggle;
+}
+
+/* Formats a FILETIME as local "YYYY-MM-DD HH:MM". Caller frees. */
+static char *
+format_filetime (gint64 ft)
+{
+  GDateTime *dt = g_date_time_new_from_unix_local (ft / 10000000LL - 11644473600LL);
+  if (!dt) return g_strdup ("?");
+  char *s = g_date_time_format (dt, "%Y-%m-%d %H:%M");
+  g_date_time_unref (dt);
+  return s;
+}
+
+/* Fills the Last logon and DNS lines for `computer`. */
+static void
+update_activity (SbvComputersPanel *self, SbvComputer *computer)
+{
+  gint64 logon = sbv_computer_get_last_logon (computer);
+  char  *l     = logon > 0 ? format_filetime (logon) : g_strdup ("never");
+  gtk_label_set_text (GTK_LABEL (self->activity_label), l);
+  g_free (l);
+
+  const char *host  = sbv_computer_get_dns_hostname (computer);
+  gint        state = sbv_computer_get_dns_registered (computer);
+  const char *text  = !host || !*host ? "No DNS host name set"
+                    : state == 1      ? "Has an address record"
+                    : state == 0      ? "No A or AAAA record in AD DNS"
+                                      : "Not checked";
+  gtk_label_set_text (GTK_LABEL (self->dns_state_label), text);
+  if (state == 0) gtk_widget_add_css_class (self->dns_state_label, "warning");
+  else            gtk_widget_remove_css_class (self->dns_state_label, "warning");
 }
 
 /* ── Load computer into detail form ─────────────────────────────────────── */
@@ -218,6 +285,7 @@ load_computer_into_detail (SbvComputersPanel *self, SbvComputer *computer)
                          sbv_computer_get_dns_hostname (computer) ?: "");
   gtk_check_button_set_active (GTK_CHECK_BUTTON (self->enabled_check),
                                 sbv_computer_get_enabled (computer));
+  update_activity (self, computer);
 
   /* SPNs — copy current values into the working list */
   if (self->working_spns)
@@ -985,8 +1053,7 @@ populate_raw_attrs (GtkWidget *box, GHashTable *attrs, int label_width)
   for (GList *l = keys; l; l = l->next) {
     const char  *attr   = l->data;
     char       **vals   = g_hash_table_lookup (attrs, attr);
-    char        *joined = (vals && vals[0]) ? g_strjoinv ("; ", vals)
-                                            : g_strdup ("\xe2\x80\x94");
+    char        *joined = sbv_attr_join_display (attr, vals);
     gtk_box_append (GTK_BOX (box), make_raw_attr_row (attr, joined, label_width));
     g_free (joined);
   }
@@ -1071,7 +1138,7 @@ on_bulk_done (GObject *source, GAsyncResult *result, gpointer user_data)
   set_bulk_busy (self, FALSE);
   if (!r) {
     GtkWidget *win = gtk_widget_get_ancestor (GTK_WIDGET (self), GTK_TYPE_WINDOW);
-    GtkWidget *dlg = adw_message_dialog_new (win ? GTK_WINDOW (win) : NULL,
+    GtkWidget *dlg = sbv_message_dialog_new (win ? GTK_WINDOW (win) : NULL,
                                              "Couldn't start", err->message);
     adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "close", "_Close");
     gtk_window_present (GTK_WINDOW (dlg));
@@ -1395,13 +1462,30 @@ sbv_computers_panel_init (SbvComputersPanel *self)
     gtk_widget_set_margin_bottom (filter_bar, 6);
     gtk_widget_set_margin_start  (filter_bar, 8);
     gtk_widget_set_margin_end    (filter_bar, 8);
-    self->disabled_toggle = gtk_toggle_button_new_with_label ("Disabled");
-    gtk_widget_set_tooltip_text (self->disabled_toggle,
-                                 "Show only disabled computers");
-    g_signal_connect (self->disabled_toggle, "toggled",
-                      G_CALLBACK (on_filter_toggled), self);
-    gtk_box_append (GTK_BOX (filter_bar), self->disabled_toggle);
+    self->disabled_toggle = add_filter_toggle (self, filter_bar, "Disabled",
+                                               "Show only disabled computers");
+    self->nodns_toggle    = add_filter_toggle (self, filter_bar, "No DNS",
+        "Show only computers whose DNS host name has no A or AAAA record in "
+        "the DC's DNS zones, or that have no DNS host name");
     gtk_box_append (GTK_BOX (left_box), filter_bar);
+
+    GtkWidget *age_bar = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_bottom (age_bar, 6);
+    gtk_widget_set_margin_start  (age_bar, 8);
+    gtk_widget_set_margin_end    (age_bar, 8);
+    self->inactive_toggle = add_filter_toggle (self, age_bar, "Inactive",
+        "Show only computers with no logon in the number of days given. "
+        "Computers that never logged on show once they are that old. The "
+        "logon time replicates, so it can lag by up to two weeks.");
+    self->days_spin = gtk_spin_button_new_with_range (1, 3650, 1);
+    gtk_spin_button_set_value (GTK_SPIN_BUTTON (self->days_spin), 90);
+    gtk_widget_set_tooltip_text (self->days_spin, "Days used by the Inactive filter");
+    g_signal_connect (self->days_spin, "value-changed", G_CALLBACK (on_days_changed), self);
+    gtk_box_append (GTK_BOX (age_bar), self->days_spin);
+    GtkWidget *days_lbl = gtk_label_new ("days");
+    gtk_widget_add_css_class (days_lbl, "dim-label");
+    gtk_box_append (GTK_BOX (age_bar), days_lbl);
+    gtk_box_append (GTK_BOX (left_box), age_bar);
 
     gtk_box_append (GTK_BOX (left_box),
                     gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
@@ -1510,6 +1594,17 @@ sbv_computers_panel_init (SbvComputersPanel *self)
     gtk_widget_add_css_class (self->dns_hostname_entry, "monospace");
     gtk_box_append (GTK_BOX (form),
                     make_field_row ("DNS Hostname", self->dns_hostname_entry));
+
+    self->dns_state_label = gtk_label_new ("");
+    gtk_label_set_xalign (GTK_LABEL (self->dns_state_label), 0);
+    gtk_box_append (GTK_BOX (form), make_field_row ("DNS Record", self->dns_state_label));
+
+    self->activity_label = gtk_label_new ("");
+    gtk_label_set_xalign (GTK_LABEL (self->activity_label), 0);
+    gtk_widget_set_tooltip_text (self->activity_label,
+        "From lastLogonTimestamp, which replicates and can lag the real last "
+        "logon by up to two weeks.");
+    gtk_box_append (GTK_BOX (form), make_field_row ("Last Logon", self->activity_label));
 
     self->description_entry = gtk_entry_new ();
     gtk_entry_set_placeholder_text (GTK_ENTRY (self->description_entry),

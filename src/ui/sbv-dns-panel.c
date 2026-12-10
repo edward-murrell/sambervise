@@ -1,4 +1,5 @@
 #include "sbv-dns-panel.h"
+#include "sbv-message-dialog.h"
 #include "sbv-window.h"
 #include "../backend/sbv-dnszone-backend.h"
 #include "../model/sbv-search.h"
@@ -30,6 +31,7 @@ struct _SbvDnsPanel {
   GtkWidget *search_entry;
   GtkWidget *add_btn;
   GtkWidget *delete_zone_btn;
+  GtkWidget *aging_btn;
 };
 
 G_DEFINE_TYPE (SbvDnsPanel, sbv_dns_panel, GTK_TYPE_BOX)
@@ -108,9 +110,16 @@ typedef struct {
   GtkWidget *value_entry;
   GtkWidget *format_label;
   GtkWidget *ttl_spin;
+  GtkWidget *ptr_check;      /* add only: also add the PTR record */
   GtkWidget *error_label;
   GtkWidget *save_btn;
   GtkWidget *spinner;
+
+  /* Set when Add should follow with a PTR record. */
+  char      *ptr_zone_dn;
+  char      *ptr_name;
+  char      *ptr_target;     /* the new record's full name */
+  guint32    ptr_ttl;
 
   int        refs;
   gboolean   alive;
@@ -125,6 +134,9 @@ record_ctx_unref (RecordCtx *ctx)
   g_free (ctx->zone_dn);
   g_free (ctx->zone_name);
   g_free (ctx->node_dn);
+  g_free (ctx->ptr_zone_dn);
+  g_free (ctx->ptr_name);
+  g_free (ctx->ptr_target);
   sbv_dns_record_free (ctx->old);
   g_free (ctx);
 }
@@ -168,7 +180,29 @@ relative_name (const char *typed, const char *zone)
   return s;
 }
 
-/* Save completion: close and reload, or show the DC's reason. */
+/* PTR completion after an Add: report how it went. The A or AAAA record
+ * is already in, so the dialog closes either way. */
+static void
+on_ptr_saved (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  RecordCtx *ctx = user_data;
+  GError    *err = NULL;
+
+  if (sbv_dns_record_change_finish (SBV_CONNECTION (source), result, &err)) {
+    toast (ctx->panel, "Record and PTR record added");
+  } else {
+    char *msg = g_strdup_printf ("Record added, but not the PTR record: %s", err->message);
+    toast (ctx->panel, msg);
+    g_free (msg);
+  }
+  g_clear_error (&err);
+  load_records (ctx->panel);
+  if (ctx->alive) gtk_window_destroy (ctx->window);
+  record_ctx_unref (ctx);
+}
+
+/* Save completion: close and reload, or show the DC's reason. Follows an
+ * Add with the PTR record when one was asked for. */
 static void
 on_record_saved (GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -176,6 +210,12 @@ on_record_saved (GObject *source, GAsyncResult *result, gpointer user_data)
   GError    *err = NULL;
   gboolean   ok  = sbv_dns_record_change_finish (SBV_CONNECTION (source), result, &err);
 
+  if (ok && ctx->ptr_zone_dn && ctx->panel->conn) {
+    sbv_dns_record_add_async (ctx->panel->conn, ctx->ptr_zone_dn, ctx->ptr_name,
+                              SBV_DNS_TYPE_PTR, ctx->ptr_target, ctx->ptr_ttl,
+                              NULL, on_ptr_saved, ctx);
+    return;   /* on_ptr_saved drops the reference */
+  }
   if (ok) {
     toast (ctx->panel, ctx->old ? "Record updated" : "Record added");
     load_records (ctx->panel);
@@ -187,6 +227,70 @@ on_record_saved (GObject *source, GAsyncResult *result, gpointer user_data)
   }
   g_clear_error (&err);
   record_ctx_unref (ctx);
+}
+
+/* Finds where the PTR for `address` would go among the panel's zones.
+ * Sets the zone's name and DN and the relative name, or returns FALSE.
+ * Caller frees the outputs. */
+static gboolean
+ptr_target_for (SbvDnsPanel *self, const char *address,
+                char **zone_name, char **zone_dn, char **name)
+{
+  *zone_name = *zone_dn = *name = NULL;
+  if (!self->zones) return FALSE;
+
+  GPtrArray *names = g_ptr_array_new ();
+  for (guint i = 0; i < self->zones->len; i++)
+    g_ptr_array_add (names, ((SbvDnsZone *) g_ptr_array_index (self->zones, i))->name);
+  g_ptr_array_add (names, NULL);
+
+  gboolean found = sbv_dns_reverse_target (address, (const char * const *) names->pdata,
+                                           zone_name, name);
+  for (guint i = 0; found && i < self->zones->len; i++) {
+    SbvDnsZone *z = g_ptr_array_index (self->zones, i);
+    if (g_ascii_strcasecmp (z->name, *zone_name) == 0) *zone_dn = g_strdup (z->dn);
+  }
+  g_ptr_array_free (names, TRUE);
+  return found && *zone_dn;
+}
+
+/* Shows the PTR option for A and AAAA, naming the reverse zone it would
+ * use, or why it can't. */
+static void
+update_ptr_check (RecordCtx *ctx)
+{
+  if (!ctx->ptr_check) return;
+  guint16 type = EDIT_TYPES[gtk_drop_down_get_selected (GTK_DROP_DOWN (ctx->type_drop))];
+  gboolean addr = type == SBV_DNS_TYPE_A || type == SBV_DNS_TYPE_AAAA;
+  gtk_widget_set_visible (ctx->ptr_check, addr);
+  if (!addr) return;
+
+  const char *value = gtk_editable_get_text (GTK_EDITABLE (ctx->value_entry));
+  char *zone = NULL, *dn = NULL, *name = NULL;
+  if (!*value) {
+    gtk_check_button_set_label (GTK_CHECK_BUTTON (ctx->ptr_check), "Also add the PTR record");
+    gtk_widget_set_sensitive (ctx->ptr_check, TRUE);
+  } else if (ptr_target_for (ctx->panel, value, &zone, &dn, &name)) {
+    char *label = g_strdup_printf ("Also add the PTR record in %s", zone);
+    gtk_check_button_set_label (GTK_CHECK_BUTTON (ctx->ptr_check), label);
+    gtk_widget_set_sensitive (ctx->ptr_check, TRUE);
+    g_free (label);
+  } else {
+    gtk_check_button_set_label (GTK_CHECK_BUTTON (ctx->ptr_check),
+                                "No reverse zone covers this address");
+    gtk_widget_set_sensitive (ctx->ptr_check, FALSE);
+  }
+  g_free (zone);
+  g_free (dn);
+  g_free (name);
+}
+
+/* Value entry changes: refresh the PTR option. */
+static void
+on_value_changed (GtkEditable *e, gpointer user_data)
+{
+  (void) e;
+  update_ptr_check (user_data);
 }
 
 /* Save button: check the input, then add or update. */
@@ -233,6 +337,32 @@ on_record_save (GtkButton *btn, gpointer user_data)
     g_free (name);
     return;
   }
+
+  /* Work out the PTR now, so a missing zone shows before anything is
+   * written. */
+  g_clear_pointer (&ctx->ptr_zone_dn, g_free);
+  if (ctx->ptr_check && gtk_widget_get_visible (ctx->ptr_check) &&
+      gtk_widget_get_sensitive (ctx->ptr_check) &&
+      gtk_check_button_get_active (GTK_CHECK_BUTTON (ctx->ptr_check))) {
+    char *zone = NULL;
+    g_free (ctx->ptr_name);
+    if (!ptr_target_for (ctx->panel, value, &zone, &ctx->ptr_zone_dn, &ctx->ptr_name)) {
+      ctx->refs--;
+      gtk_widget_set_sensitive (ctx->save_btn, TRUE);
+      gtk_widget_set_visible (ctx->spinner, FALSE);
+      record_error (ctx, "No reverse zone covers this address. Untick the PTR "
+                         "option, or create the reverse zone first.");
+      g_free (name);
+      return;
+    }
+    g_free (zone);
+    g_free (ctx->ptr_target);
+    ctx->ptr_target = strcmp (name, "@") == 0
+      ? g_strdup (ctx->zone_name)
+      : g_strdup_printf ("%s.%s", name, ctx->zone_name);
+    ctx->ptr_ttl = ttl;
+  }
+
   sbv_dns_record_add_async (conn, ctx->zone_dn, name, type, value, ttl,
                             NULL, on_record_saved, ctx);
   g_free (name);
@@ -252,6 +382,7 @@ on_type_changed (GObject *obj, GParamSpec *pspec, gpointer user_data)
   gtk_entry_set_placeholder_text (GTK_ENTRY (ctx->value_entry), hint);
   gtk_label_set_text (GTK_LABEL (ctx->format_label), sbv_dns_value_format (type));
   g_free (hint);
+  update_ptr_check (ctx);
 }
 
 /* Builds a labelled form row. */
@@ -266,6 +397,19 @@ form_row (const char *label, GtkWidget *widget)
   gtk_box_append (GTK_BOX (box), lbl);
   gtk_widget_set_hexpand (widget, TRUE);
   gtk_box_append (GTK_BOX (box), widget);
+  return box;
+}
+
+/* Stacks a caption under a form row, lined up with the row's widget.
+ * Keeps the gap tighter than the form's spacing without negative margins,
+ * which GTK rejects with size warnings. */
+static GtkWidget *
+form_row_hinted (GtkWidget *row, GtkWidget *hint)
+{
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_box_append (GTK_BOX (box), row);
+  gtk_widget_set_margin_start (hint, 98);
+  gtk_box_append (GTK_BOX (box), hint);
   return box;
 }
 
@@ -337,17 +481,13 @@ show_record_dialog (SbvDnsPanel *self, SbvDnsEntry *entry)
 
   ctx->value_entry = gtk_entry_new ();
   gtk_entry_set_activates_default (GTK_ENTRY (ctx->value_entry), TRUE);
-  gtk_box_append (GTK_BOX (form), form_row ("Value", ctx->value_entry));
-
-  /* Lines up under the value entry: label width plus spacing. */
   ctx->format_label = gtk_label_new (NULL);
   gtk_label_set_xalign (GTK_LABEL (ctx->format_label), 0);
   gtk_label_set_wrap (GTK_LABEL (ctx->format_label), TRUE);
   gtk_widget_add_css_class (ctx->format_label, "dim-label");
   gtk_widget_add_css_class (ctx->format_label, "caption");
-  gtk_widget_set_margin_start (ctx->format_label, 98);
-  gtk_widget_set_margin_top (ctx->format_label, -4);
-  gtk_box_append (GTK_BOX (form), ctx->format_label);
+  gtk_box_append (GTK_BOX (form),
+                  form_row_hinted (form_row ("Value", ctx->value_entry), ctx->format_label));
 
   ctx->ttl_spin = gtk_spin_button_new_with_range (0, 2147483647, 60);
   gtk_spin_button_set_value (GTK_SPIN_BUTTON (ctx->ttl_spin), SBV_DNS_DEFAULT_TTL);
@@ -357,6 +497,16 @@ show_record_dialog (SbvDnsPanel *self, SbvDnsEntry *entry)
   gtk_widget_add_css_class (secs, "dim-label");
   gtk_box_append (GTK_BOX (ttl_box), secs);
   gtk_box_append (GTK_BOX (form), form_row ("TTL", ttl_box));
+
+  if (!entry) {
+    ctx->ptr_check = gtk_check_button_new_with_label ("Also add the PTR record");
+    gtk_widget_set_margin_start (ctx->ptr_check, 94);
+    gtk_widget_set_tooltip_text (ctx->ptr_check,
+        "Adds the reverse lookup record in the reverse zone that covers the "
+        "address, pointing back at this name");
+    gtk_box_append (GTK_BOX (form), ctx->ptr_check);
+    g_signal_connect (ctx->value_entry, "changed", G_CALLBACK (on_value_changed), ctx);
+  }
 
   ctx->error_label = gtk_label_new (NULL);
   gtk_label_set_wrap (GTK_LABEL (ctx->error_label), TRUE);
@@ -400,7 +550,7 @@ on_record_deleted (GObject *source, GAsyncResult *result, gpointer user_data)
   if (sbv_dns_record_change_finish (SBV_CONNECTION (source), result, &err)) {
     toast (self, "Record deleted");
   } else {
-    GtkWidget *dlg = adw_message_dialog_new (parent_window (self),
+    GtkWidget *dlg = sbv_message_dialog_new (parent_window (self),
                                              "Couldn't delete the record", err->message);
     adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "close", "_Close");
     gtk_window_present (GTK_WINDOW (dlg));
@@ -433,7 +583,7 @@ on_delete_clicked (GtkButton *btn, gpointer user_data)
 
   char *type = sbv_dns_type_name (entry->record->type);
   char *body = g_strdup_printf ("%s %s %s", entry->name, type, entry->record->value);
-  GtkWidget *dlg = adw_message_dialog_new (parent_window (self), "Delete this record?", body);
+  GtkWidget *dlg = sbv_message_dialog_new (parent_window (self), "Delete this record?", body);
   adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "cancel", "_Cancel");
   adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "delete", "_Delete");
   adw_message_dialog_set_response_appearance (ADW_MESSAGE_DIALOG (dlg), "delete",
@@ -457,12 +607,213 @@ on_delete_clicked (GtkButton *btn, gpointer user_data)
   g_free (body);
 }
 
+/* ── SOA ────────────────────────────────────────────────────────────────── */
+
+/* State for the Edit SOA dialog. One ref for the window and one for the
+ * save in flight. `alive` clears when the window goes. */
+typedef struct {
+  SbvDnsPanel *panel;        /* owned ref */
+  GtkWindow   *window;
+  char        *zone_dn;
+  GtkWidget   *mname_entry;
+  GtkWidget   *rname_entry;
+  GtkWidget   *spins[5];     /* refresh, retry, expire, minimum, TTL */
+  GtkWidget   *error_label;
+  GtkWidget   *save_btn;
+  GtkWidget   *spinner;
+  int          refs;
+  gboolean     alive;
+} SoaCtx;
+
+/* Drops one reference and frees the context on the last one. */
+static void
+soa_ctx_unref (SoaCtx *ctx)
+{
+  if (--ctx->refs > 0) return;
+  g_object_unref (ctx->panel);
+  g_free (ctx->zone_dn);
+  g_free (ctx);
+}
+
+/* Window "destroy": mark the widgets gone. */
+static void
+on_soa_window_destroy (GtkWidget *w, gpointer user_data)
+{
+  (void) w;
+  SoaCtx *ctx = user_data;
+  ctx->alive = FALSE;
+  soa_ctx_unref (ctx);
+}
+
+/* Save completion: close and reload, or show the DC's reason. */
+static void
+on_soa_saved (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  SoaCtx *ctx = user_data;
+  GError *err = NULL;
+  if (sbv_dns_record_change_finish (SBV_CONNECTION (source), result, &err)) {
+    toast (ctx->panel, "SOA record updated");
+    load_records (ctx->panel);
+    if (ctx->alive) gtk_window_destroy (ctx->window);
+  } else if (ctx->alive) {
+    gtk_widget_set_visible (ctx->spinner, FALSE);
+    gtk_widget_set_sensitive (ctx->save_btn, TRUE);
+    gtk_label_set_text (GTK_LABEL (ctx->error_label), err->message);
+    gtk_widget_set_visible (ctx->error_label, TRUE);
+  }
+  g_clear_error (&err);
+  soa_ctx_unref (ctx);
+}
+
+/* Save button: check the names, then write the SOA. */
+static void
+on_soa_save (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SoaCtx *ctx = user_data;
+  if (!ctx->panel->conn) return;
+
+  char *mname = g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (ctx->mname_entry))));
+  char *rname = g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (ctx->rname_entry))));
+  /* Accept a mailbox as typed in mail form and store it in DNS form. */
+  char *at = strchr (rname, '@');
+  if (at) *at = '.';
+
+  if (!sbv_dns_name_valid (mname, FALSE) || !sbv_dns_name_valid (rname, FALSE)) {
+    gtk_label_set_text (GTK_LABEL (ctx->error_label),
+                        "Enter the name server and contact as host names, such "
+                        "as dc1.example.com and hostmaster.example.com.");
+    gtk_widget_set_visible (ctx->error_label, TRUE);
+    g_free (mname);
+    g_free (rname);
+    return;
+  }
+
+  SbvDnsSoa soa = {
+    .mname   = mname,
+    .rname   = rname,
+    .refresh = (guint32) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (ctx->spins[0])),
+    .retry   = (guint32) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (ctx->spins[1])),
+    .expire  = (guint32) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (ctx->spins[2])),
+    .minimum = (guint32) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (ctx->spins[3])),
+    .ttl     = (guint32) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (ctx->spins[4])),
+  };
+  gtk_widget_set_visible (ctx->error_label, FALSE);
+  gtk_widget_set_sensitive (ctx->save_btn, FALSE);
+  gtk_widget_set_visible (ctx->spinner, TRUE);
+  ctx->refs++;
+  sbv_dns_soa_update_async (ctx->panel->conn, ctx->zone_dn, &soa, NULL, on_soa_saved, ctx);
+  g_free (mname);
+  g_free (rname);
+}
+
+/* Opens the Edit SOA dialog for the SOA record in `entry`. */
+static void
+show_soa_dialog (SbvDnsPanel *self, SbvDnsEntry *entry)
+{
+  if (!self->conn || !self->zone_dn) return;
+  SbvDnsSoa soa;
+  if (!sbv_dns_soa_parse (entry->record->raw, &soa)) return;
+
+  SoaCtx *ctx  = g_new0 (SoaCtx, 1);
+  ctx->panel   = g_object_ref (self);
+  ctx->zone_dn = g_strdup (self->zone_dn);
+  ctx->refs    = 1;
+  ctx->alive   = TRUE;
+
+  GtkWidget *win = gtk_window_new ();
+  gtk_window_set_title (GTK_WINDOW (win), "Edit SOA");
+  gtk_window_set_modal (GTK_WINDOW (win), TRUE);
+  gtk_window_set_default_size (GTK_WINDOW (win), 460, -1);
+  GtkWindow *parent = parent_window (self);
+  if (parent) gtk_window_set_transient_for (GTK_WINDOW (win), parent);
+  ctx->window = GTK_WINDOW (win);
+
+  GtkWidget *vbox   = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  GtkWidget *header = adw_header_bar_new ();
+  adw_header_bar_set_show_end_title_buttons (ADW_HEADER_BAR (header), FALSE);
+  GtkWidget *cancel = gtk_button_new_with_label ("Cancel");
+  g_signal_connect_swapped (cancel, "clicked", G_CALLBACK (gtk_window_destroy), win);
+  adw_header_bar_pack_start (ADW_HEADER_BAR (header), cancel);
+  ctx->save_btn = gtk_button_new_with_label ("Save");
+  gtk_widget_add_css_class (ctx->save_btn, "suggested-action");
+  g_signal_connect (ctx->save_btn, "clicked", G_CALLBACK (on_soa_save), ctx);
+  adw_header_bar_pack_end (ADW_HEADER_BAR (header), ctx->save_btn);
+  ctx->spinner = gtk_spinner_new ();
+  gtk_spinner_start (GTK_SPINNER (ctx->spinner));
+  gtk_widget_set_visible (ctx->spinner, FALSE);
+  adw_header_bar_pack_end (ADW_HEADER_BAR (header), ctx->spinner);
+  gtk_box_append (GTK_BOX (vbox), header);
+
+  GtkWidget *form = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_top    (form, 16);
+  gtk_widget_set_margin_bottom (form, 16);
+  gtk_widget_set_margin_start  (form, 16);
+  gtk_widget_set_margin_end    (form, 16);
+
+  ctx->mname_entry = gtk_entry_new ();
+  gtk_editable_set_text (GTK_EDITABLE (ctx->mname_entry), soa.mname);
+  gtk_widget_set_tooltip_text (ctx->mname_entry, "The zone's primary name server");
+  gtk_box_append (GTK_BOX (form), form_row ("Primary", ctx->mname_entry));
+
+  ctx->rname_entry = gtk_entry_new ();
+  gtk_editable_set_text (GTK_EDITABLE (ctx->rname_entry), soa.rname);
+  gtk_widget_set_tooltip_text (ctx->rname_entry,
+      "The contact mailbox, with the @ written as a dot. A typed @ is changed for you.");
+  gtk_box_append (GTK_BOX (form), form_row ("Contact", ctx->rname_entry));
+
+  const char *labels[]  = { "Refresh", "Retry", "Expire", "Minimum TTL", "TTL" };
+  const char *tips[]    = {
+    "How often secondary servers check for changes",
+    "How long a secondary waits to retry after a failed check",
+    "How long a secondary keeps answering without reaching the primary",
+    "How long resolvers cache a name that doesn't exist",
+    "How long resolvers cache this SOA record",
+  };
+  guint32     values[]  = { soa.refresh, soa.retry, soa.expire, soa.minimum, soa.ttl };
+  for (guint i = 0; i < 5; i++) {
+    ctx->spins[i] = gtk_spin_button_new_with_range (0, 2147483647, 60);
+    gtk_spin_button_set_value (GTK_SPIN_BUTTON (ctx->spins[i]), values[i]);
+    gtk_widget_set_tooltip_text (ctx->spins[i], tips[i]);
+    GtkWidget *box  = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_append (GTK_BOX (box), ctx->spins[i]);
+    GtkWidget *secs = gtk_label_new ("seconds");
+    gtk_widget_add_css_class (secs, "dim-label");
+    gtk_box_append (GTK_BOX (box), secs);
+    gtk_box_append (GTK_BOX (form), form_row (labels[i], box));
+  }
+
+  char      *serial_text = g_strdup_printf ("%u. Saving raises it by one.", soa.serial);
+  GtkWidget *serial      = gtk_label_new (serial_text);
+  gtk_label_set_xalign (GTK_LABEL (serial), 0);
+  gtk_box_append (GTK_BOX (form), form_row ("Serial", serial));
+  g_free (serial_text);
+
+  ctx->error_label = gtk_label_new (NULL);
+  gtk_label_set_wrap (GTK_LABEL (ctx->error_label), TRUE);
+  gtk_label_set_xalign (GTK_LABEL (ctx->error_label), 0);
+  gtk_widget_add_css_class (ctx->error_label, "error");
+  gtk_widget_set_visible (ctx->error_label, FALSE);
+  gtk_box_append (GTK_BOX (form), ctx->error_label);
+
+  gtk_box_append (GTK_BOX (vbox), form);
+  gtk_window_set_child (GTK_WINDOW (win), vbox);
+  gtk_window_set_default_widget (GTK_WINDOW (win), ctx->save_btn);
+  g_signal_connect (win, "destroy", G_CALLBACK (on_soa_window_destroy), ctx);
+  gtk_window_present (GTK_WINDOW (win));
+  sbv_dns_soa_clear (&soa);
+}
+
 /* Row's edit button. */
 static void
 on_edit_clicked (GtkButton *btn, gpointer user_data)
 {
   SbvDnsEntry *entry = g_object_get_data (G_OBJECT (btn), "sbv-entry");
-  if (entry) show_record_dialog (SBV_DNS_PANEL (user_data), entry);
+  if (!entry) return;
+  if (entry->record->type == SBV_DNS_TYPE_SOA)
+    show_soa_dialog (SBV_DNS_PANEL (user_data), entry);
+  else
+    show_record_dialog (SBV_DNS_PANEL (user_data), entry);
 }
 
 /* "Add Record…" button. */
@@ -636,16 +987,13 @@ on_new_zone_clicked (GtkButton *btn, gpointer user_data)
   ctx->name_entry = gtk_entry_new ();
   gtk_entry_set_placeholder_text (GTK_ENTRY (ctx->name_entry), "example.org or 192.168.9.0/24");
   gtk_entry_set_activates_default (GTK_ENTRY (ctx->name_entry), TRUE);
-  gtk_box_append (GTK_BOX (form), form_row ("Zone", ctx->name_entry));
-
   ctx->preview = gtk_label_new (NULL);
   gtk_label_set_xalign (GTK_LABEL (ctx->preview), 0);
   gtk_label_set_wrap (GTK_LABEL (ctx->preview), TRUE);
   gtk_widget_add_css_class (ctx->preview, "dim-label");
   gtk_widget_add_css_class (ctx->preview, "caption");
-  gtk_widget_set_margin_start (ctx->preview, 98);
-  gtk_widget_set_margin_top (ctx->preview, -4);
-  gtk_box_append (GTK_BOX (form), ctx->preview);
+  gtk_box_append (GTK_BOX (form),
+                  form_row_hinted (form_row ("Zone", ctx->name_entry), ctx->preview));
 
   const char *parts[] = { "All DCs in this domain", "All DCs in the forest", NULL };
   ctx->part_drop = gtk_drop_down_new_from_strings (parts);
@@ -674,6 +1022,206 @@ on_new_zone_clicked (GtkButton *btn, gpointer user_data)
   g_signal_connect (win, "destroy", G_CALLBACK (on_zone_window_destroy), ctx);
   gtk_window_present (GTK_WINDOW (win));
   gtk_widget_grab_focus (ctx->name_entry);
+}
+
+/* ── Aging ──────────────────────────────────────────────────────────────── */
+
+/* State for the Aging dialog. One ref for the window and one for the save
+ * in flight. `alive` clears when the window goes. */
+typedef struct {
+  SbvDnsPanel *panel;        /* owned ref */
+  GtkWindow   *window;
+  char        *zone_dn;
+  char        *zone_name;
+  GtkWidget   *aging_switch;
+  GtkWidget   *norefresh_spin;
+  GtkWidget   *refresh_spin;
+  GtkWidget   *error_label;
+  GtkWidget   *save_btn;
+  GtkWidget   *spinner;
+  int          refs;
+  gboolean     alive;
+} AgingCtx;
+
+/* Drops one reference and frees the context on the last one. */
+static void
+aging_ctx_unref (AgingCtx *ctx)
+{
+  if (--ctx->refs > 0) return;
+  g_object_unref (ctx->panel);
+  g_free (ctx->zone_dn);
+  g_free (ctx->zone_name);
+  g_free (ctx);
+}
+
+/* Window "destroy": mark the widgets gone. */
+static void
+on_aging_window_destroy (GtkWidget *w, gpointer user_data)
+{
+  (void) w;
+  AgingCtx *ctx = user_data;
+  ctx->alive = FALSE;
+  aging_ctx_unref (ctx);
+}
+
+/* Save completion: close and reload the zones, or show the DC's reason. */
+static void
+on_aging_saved (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  AgingCtx *ctx = user_data;
+  GError   *err = NULL;
+  if (sbv_dns_zone_change_finish (SBV_CONNECTION (source), result, &err)) {
+    toast (ctx->panel, "Aging settings saved");
+    reload_zones (ctx->panel, ctx->zone_name);
+    if (ctx->alive) gtk_window_destroy (ctx->window);
+  } else if (ctx->alive) {
+    gtk_widget_set_visible (ctx->spinner, FALSE);
+    gtk_widget_set_sensitive (ctx->save_btn, TRUE);
+    gtk_label_set_text (GTK_LABEL (ctx->error_label), err->message);
+    gtk_widget_set_visible (ctx->error_label, TRUE);
+  }
+  g_clear_error (&err);
+  aging_ctx_unref (ctx);
+}
+
+/* Save button: write the three aging settings. */
+static void
+on_aging_save (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  AgingCtx *ctx = user_data;
+  if (!ctx->panel->conn) return;
+  gtk_widget_set_visible (ctx->error_label, FALSE);
+  gtk_widget_set_sensitive (ctx->save_btn, FALSE);
+  gtk_widget_set_visible (ctx->spinner, TRUE);
+  ctx->refs++;
+  sbv_dns_zone_aging_async (ctx->panel->conn, ctx->zone_dn,
+      gtk_switch_get_active (GTK_SWITCH (ctx->aging_switch)),
+      (guint32) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (ctx->norefresh_spin)),
+      (guint32) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (ctx->refresh_spin)),
+      NULL, on_aging_saved, ctx);
+}
+
+/* Greys out the intervals while aging is off. */
+static void
+on_aging_toggled (GObject *obj, GParamSpec *pspec, gpointer user_data)
+{
+  (void) pspec;
+  AgingCtx *ctx = user_data;
+  gboolean  on  = gtk_switch_get_active (GTK_SWITCH (obj));
+  gtk_widget_set_sensitive (ctx->norefresh_spin, on);
+  gtk_widget_set_sensitive (ctx->refresh_spin, on);
+}
+
+/* "Aging…": opens the selected zone's aging settings. */
+static void
+on_aging_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvDnsPanel *self = SBV_DNS_PANEL (user_data);
+  SbvDnsZone  *zone = NULL;
+  for (guint i = 0; self->zones && i < self->zones->len; i++) {
+    SbvDnsZone *z = g_ptr_array_index (self->zones, i);
+    if (self->zone_dn && strcmp (z->dn, self->zone_dn) == 0) zone = z;
+  }
+  if (!self->conn || !zone) return;
+
+  AgingCtx *ctx  = g_new0 (AgingCtx, 1);
+  ctx->panel     = g_object_ref (self);
+  ctx->zone_dn   = g_strdup (zone->dn);
+  ctx->zone_name = g_strdup (zone->name);
+  ctx->refs      = 1;
+  ctx->alive     = TRUE;
+
+  GtkWidget *win = gtk_window_new ();
+  char *title = g_strdup_printf ("Aging for %s", zone->name);
+  gtk_window_set_title (GTK_WINDOW (win), title);
+  g_free (title);
+  gtk_window_set_modal (GTK_WINDOW (win), TRUE);
+  gtk_window_set_default_size (GTK_WINDOW (win), 460, -1);
+  GtkWindow *parent = parent_window (self);
+  if (parent) gtk_window_set_transient_for (GTK_WINDOW (win), parent);
+  ctx->window = GTK_WINDOW (win);
+
+  GtkWidget *vbox   = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  GtkWidget *header = adw_header_bar_new ();
+  adw_header_bar_set_show_end_title_buttons (ADW_HEADER_BAR (header), FALSE);
+  GtkWidget *cancel = gtk_button_new_with_label ("Cancel");
+  g_signal_connect_swapped (cancel, "clicked", G_CALLBACK (gtk_window_destroy), win);
+  adw_header_bar_pack_start (ADW_HEADER_BAR (header), cancel);
+  ctx->save_btn = gtk_button_new_with_label ("Save");
+  gtk_widget_add_css_class (ctx->save_btn, "suggested-action");
+  g_signal_connect (ctx->save_btn, "clicked", G_CALLBACK (on_aging_save), ctx);
+  adw_header_bar_pack_end (ADW_HEADER_BAR (header), ctx->save_btn);
+  ctx->spinner = gtk_spinner_new ();
+  gtk_spinner_start (GTK_SPINNER (ctx->spinner));
+  gtk_widget_set_visible (ctx->spinner, FALSE);
+  adw_header_bar_pack_end (ADW_HEADER_BAR (header), ctx->spinner);
+  gtk_box_append (GTK_BOX (vbox), header);
+
+  GtkWidget *form = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_top    (form, 16);
+  gtk_widget_set_margin_bottom (form, 16);
+  gtk_widget_set_margin_start  (form, 16);
+  gtk_widget_set_margin_end    (form, 16);
+
+  GtkWidget *list = gtk_list_box_new ();
+  gtk_list_box_set_selection_mode (GTK_LIST_BOX (list), GTK_SELECTION_NONE);
+  gtk_widget_add_css_class (list, "boxed-list");
+
+  ctx->aging_switch = gtk_switch_new ();
+  gtk_switch_set_active (GTK_SWITCH (ctx->aging_switch), zone->aging);
+  ctx->norefresh_spin = gtk_spin_button_new_with_range (0, 87600, 1);
+  gtk_spin_button_set_value (GTK_SPIN_BUTTON (ctx->norefresh_spin), zone->norefresh_hours);
+  ctx->refresh_spin = gtk_spin_button_new_with_range (0, 87600, 1);
+  gtk_spin_button_set_value (GTK_SPIN_BUTTON (ctx->refresh_spin), zone->refresh_hours);
+
+  const struct { const char *title, *subtitle; GtkWidget *w; } rows[] = {
+    { "Scavenge stale records",
+      "Lets the DC remove dynamic records that stop being refreshed",
+      ctx->aging_switch },
+    { "No-refresh interval",
+      "Hours after an update before a refresh counts. 0 uses the default of 168.",
+      ctx->norefresh_spin },
+    { "Refresh interval",
+      "Hours after that before an unrefreshed record can go. 0 uses the default of 168.",
+      ctx->refresh_spin },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (rows); i++) {
+    GtkWidget *row = adw_action_row_new ();
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), rows[i].title);
+    adw_action_row_set_subtitle (ADW_ACTION_ROW (row), rows[i].subtitle);
+    gtk_widget_set_valign (rows[i].w, GTK_ALIGN_CENTER);
+    adw_action_row_add_suffix (ADW_ACTION_ROW (row), rows[i].w);
+    if (i == 0) adw_action_row_set_activatable_widget (ADW_ACTION_ROW (row), rows[i].w);
+    gtk_list_box_append (GTK_LIST_BOX (list), row);
+  }
+  gtk_box_append (GTK_BOX (form), list);
+
+  GtkWidget *note = gtk_label_new (
+      "Only dynamic records age. Records added in Sambervise are static. "
+      "Samba scavenges only when \"dns zone scavenging = yes\" is set in "
+      "smb.conf on the DC.");
+  gtk_label_set_wrap (GTK_LABEL (note), TRUE);
+  gtk_label_set_xalign (GTK_LABEL (note), 0);
+  gtk_widget_add_css_class (note, "dim-label");
+  gtk_widget_add_css_class (note, "caption");
+  gtk_box_append (GTK_BOX (form), note);
+
+  ctx->error_label = gtk_label_new (NULL);
+  gtk_label_set_wrap (GTK_LABEL (ctx->error_label), TRUE);
+  gtk_label_set_xalign (GTK_LABEL (ctx->error_label), 0);
+  gtk_widget_add_css_class (ctx->error_label, "error");
+  gtk_widget_set_visible (ctx->error_label, FALSE);
+  gtk_box_append (GTK_BOX (form), ctx->error_label);
+
+  g_signal_connect (ctx->aging_switch, "notify::active", G_CALLBACK (on_aging_toggled), ctx);
+  on_aging_toggled (G_OBJECT (ctx->aging_switch), NULL, ctx);
+
+  gtk_box_append (GTK_BOX (vbox), form);
+  gtk_window_set_child (GTK_WINDOW (win), vbox);
+  g_signal_connect (win, "destroy", G_CALLBACK (on_aging_window_destroy), ctx);
+  gtk_window_present (GTK_WINDOW (win));
 }
 
 /* ── Delete Zone ────────────────────────────────────────────────────────── */
@@ -717,7 +1265,7 @@ on_zone_deleted (GObject *source, GAsyncResult *result, gpointer user_data)
   if (sbv_dns_zone_change_finish (SBV_CONNECTION (source), result, &err)) {
     toast (self, "Zone deleted");
   } else {
-    GtkWidget *dlg = adw_message_dialog_new (parent_window (self),
+    GtkWidget *dlg = sbv_message_dialog_new (parent_window (self),
                                              "Couldn't delete the zone", err->message);
     adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "close", "_Close");
     gtk_window_present (GTK_WINDOW (dlg));
@@ -881,6 +1429,21 @@ record_row (SbvDnsPanel *self, SbvDnsEntry *entry)
   char      *ttl_text = g_strdup_printf ("TTL %u", entry->record->ttl);
   GtkWidget *ttl      = gtk_label_new (ttl_text);
   gtk_widget_add_css_class (ttl, "dim-label");
+  if (entry->record->timestamp) {
+    /* Dynamic: the timestamp is hours since 1601. */
+    gint64     unix_ts = (gint64) entry->record->timestamp * 3600 - 11644473600LL;
+    GDateTime *dt      = g_date_time_new_from_unix_local (unix_ts);
+    char      *when    = dt ? g_date_time_format (dt, "%Y-%m-%d %H:00") : g_strdup ("?");
+    char      *tip     = g_strdup_printf ("Dynamic record, last refreshed %s. It can be "
+                                          "scavenged if the zone ages records.", when);
+    GtkWidget *dyn     = gtk_image_new_from_icon_name ("view-refresh-symbolic");
+    gtk_widget_add_css_class (dyn, "dim-label");
+    gtk_widget_set_tooltip_text (dyn, tip);
+    gtk_box_append (GTK_BOX (box), dyn);
+    g_free (tip);
+    g_free (when);
+    if (dt) g_date_time_unref (dt);
+  }
   gtk_box_append (GTK_BOX (box), ttl);
   g_free (ttl_text);
 
@@ -898,6 +1461,17 @@ record_row (SbvDnsPanel *self, SbvDnsEntry *entry)
     g_object_set_data (G_OBJECT (del), "sbv-entry", entry);
     g_signal_connect (del, "clicked", G_CALLBACK (on_delete_clicked), self);
     gtk_box_append (GTK_BOX (box), del);
+  } else if (entry->record->type == SBV_DNS_TYPE_SOA) {
+    /* The SOA can be edited but not deleted. */
+    GtkWidget *edit = gtk_button_new_from_icon_name ("document-edit-symbolic");
+    gtk_widget_add_css_class (edit, "flat");
+    gtk_widget_set_tooltip_text (edit, "Edit the zone's SOA");
+    g_object_set_data (G_OBJECT (edit), "sbv-entry", entry);
+    g_signal_connect (edit, "clicked", G_CALLBACK (on_edit_clicked), self);
+    gtk_box_append (GTK_BOX (box), edit);
+    GtkWidget *pad = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_size_request (pad, 38, -1);
+    gtk_box_append (GTK_BOX (box), pad);
   } else {
     /* Keep the columns lined up with editable rows. */
     GtkWidget *pad = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
@@ -990,6 +1564,7 @@ on_zone_selected (GtkListBox *lb, GtkListBoxRow *row, gpointer user_data)
   gtk_label_set_text (GTK_LABEL (self->zone_title), zone ? zone->name : "");
   gtk_widget_set_sensitive (self->add_btn, zone != NULL);
   gtk_widget_set_visible (self->delete_zone_btn, zone && !zone->ad_zone);
+  gtk_widget_set_sensitive (self->aging_btn, zone != NULL);
   load_records (self);
 }
 
@@ -1130,6 +1705,12 @@ build_records (SbvDnsPanel *self)
   gtk_widget_set_sensitive (self->add_btn, FALSE);
   g_signal_connect (self->add_btn, "clicked", G_CALLBACK (on_add_clicked), self);
   gtk_box_append (GTK_BOX (bar), self->add_btn);
+
+  self->aging_btn = gtk_button_new_with_label ("Aging…");
+  gtk_widget_set_tooltip_text (self->aging_btn, "Record aging and scavenging for this zone");
+  gtk_widget_set_sensitive (self->aging_btn, FALSE);
+  g_signal_connect (self->aging_btn, "clicked", G_CALLBACK (on_aging_clicked), self);
+  gtk_box_append (GTK_BOX (bar), self->aging_btn);
 
   self->delete_zone_btn = gtk_button_new_from_icon_name ("user-trash-symbolic");
   gtk_widget_set_tooltip_text (self->delete_zone_btn, "Delete Zone…");

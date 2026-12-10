@@ -18,6 +18,7 @@ struct _SbvMemberOf {
   char          *dn;         /* the user or computer */
   char         **member_of;  /* memberOf DNs */
   gint           primary_rid; /* primary group RID; -1 = unknown */
+  guint          generation;  /* bumped by each set, to drop stale lookups */
 };
 
 G_DEFINE_TYPE (SbvMemberOf, sbv_member_of, GTK_TYPE_BOX)
@@ -85,6 +86,64 @@ on_remove_clicked (GtkButton *btn, gpointer user_data)
   sbv_groups_remove_member_async (self->conn, group, self->dn, NULL,
                                   on_remove_done, g_object_ref (self));
   g_object_unref (group);
+}
+
+/* ── Primary group ──────────────────────────────────────────────────────── */
+
+/* Carries the generation a RID lookup started in. */
+typedef struct {
+  SbvMemberOf *self;   /* owned ref */
+  guint        generation;
+} LookupCtx;
+
+/* RID lookup completion: names the primary group, unless the section has
+ * moved on to another object since. */
+static void
+on_primary_lookup_done (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  LookupCtx *ctx   = user_data;
+  SbvGroup  *group = sbv_groups_lookup_rid_finish (SBV_CONNECTION (source), result, NULL);
+
+  if (group && ctx->generation == ctx->self->generation) {
+    char *text = g_strdup_printf ("Primary group: %s", sbv_group_get_display_name (group));
+    gtk_label_set_text (GTK_LABEL (ctx->self->primary_label), text);
+    gtk_widget_set_tooltip_text (ctx->self->primary_label, sbv_group_get_dn (group));
+    g_free (text);
+  }
+  g_clear_object (&group);
+  g_object_unref (ctx->self);
+  g_free (ctx);
+}
+
+/* Set-primary completion: report the error, or tell the panel to reload. */
+static void
+on_set_primary_done (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  SbvMemberOf *self = SBV_MEMBER_OF (user_data);
+  GError      *err  = NULL;
+
+  gtk_widget_set_sensitive (self->list_box, TRUE);
+  if (!sbv_groups_set_primary_finish (SBV_CONNECTION (source), result, &err)) {
+    show_error (self, err->message);
+    g_error_free (err);
+  } else {
+    g_signal_emit (self, signals[SIGNAL_CHANGED], 0);
+  }
+  g_object_unref (self);
+}
+
+/* "Make primary" button: makes the row's group the primary group. */
+static void
+on_make_primary_clicked (GtkButton *btn, gpointer user_data)
+{
+  SbvMemberOf *self     = SBV_MEMBER_OF (user_data);
+  const char  *group_dn = g_object_get_data (G_OBJECT (btn), "group-dn");
+  if (!self->conn || !self->dn || !group_dn) return;
+
+  show_error (self, NULL);
+  gtk_widget_set_sensitive (self->list_box, FALSE);
+  sbv_groups_set_primary_async (self->conn, self->dn, group_dn, NULL,
+                                on_set_primary_done, g_object_ref (self));
 }
 
 /* ── Group picker dialog ────────────────────────────────────────────────── */
@@ -426,6 +485,9 @@ sbv_member_of_set (SbvMemberOf *self, SbvConnection *conn, const char *dn,
   show_error (self, NULL);
   gtk_widget_set_sensitive (self->list_box, TRUE);
 
+  self->generation++;
+  gtk_widget_set_tooltip_text (self->primary_label,
+      "The primary group is set on the account and isn't listed in memberOf.");
   if (primary_group_id < 0) {
     gtk_widget_set_visible (self->primary_label, FALSE);
   } else {
@@ -435,6 +497,15 @@ sbv_member_of_set (SbvMemberOf *self, SbvConnection *conn, const char *dn,
     gtk_label_set_text (GTK_LABEL (self->primary_label), text);
     gtk_widget_set_visible (self->primary_label, TRUE);
     g_free (text);
+
+    /* Not a well-known group: look its name up. */
+    if (!name && conn) {
+      LookupCtx *ctx  = g_new0 (LookupCtx, 1);
+      ctx->self       = g_object_ref (self);
+      ctx->generation = self->generation;
+      sbv_groups_lookup_rid_async (conn, primary_group_id, NULL,
+                                   on_primary_lookup_done, ctx);
+    }
   }
 
   /* Remove rows by index so the placeholder stays. */
@@ -474,6 +545,14 @@ sbv_member_of_set (SbvMemberOf *self, SbvConnection *conn, const char *dn,
     gtk_widget_set_hexpand (lbl, TRUE);
     gtk_widget_set_tooltip_text (lbl, self->member_of[i]);
     gtk_box_append (GTK_BOX (row), lbl);
+
+    GtkWidget *primary = gtk_button_new_from_icon_name ("starred-symbolic");
+    gtk_widget_add_css_class (primary, "flat");
+    gtk_widget_set_tooltip_text (primary, "Make this the primary group");
+    g_object_set_data_full (G_OBJECT (primary), "group-dn",
+                            g_strdup (self->member_of[i]), g_free);
+    g_signal_connect (primary, "clicked", G_CALLBACK (on_make_primary_clicked), self);
+    gtk_box_append (GTK_BOX (row), primary);
 
     GtkWidget *rm = gtk_button_new_from_icon_name ("list-remove-symbolic");
     gtk_widget_add_css_class (rm, "flat");

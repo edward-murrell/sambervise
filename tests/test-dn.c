@@ -190,6 +190,20 @@ test_filter_escape (void)
   g_free (e);
 }
 
+/* Every byte becomes \\xx, including printable ones. */
+static void
+test_filter_escape_binary (void)
+{
+  const guint8 data[] = { 0x01, 0x05, 0x41, 0xff, 0x00 };
+  char *t = sbv_ldap_filter_escape_binary (data, sizeof data);
+  g_assert_cmpstr (t, ==, "\\01\\05\\41\\ff\\00");
+  g_free (t);
+
+  t = sbv_ldap_filter_escape_binary (data, 0);
+  g_assert_cmpstr (t, ==, "");
+  g_free (t);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -203,5 +217,6 @@ main (int argc, char *argv[])
   g_test_add_func ("/dn/domain-name",      test_dn_domain_name);
   g_test_add_func ("/dn/path-components",  test_dn_path_components);
   g_test_add_func ("/dn/filter-escape", test_filter_escape);
+  g_test_add_func ("/dn/filter-escape-binary", test_filter_escape_binary);
   return g_test_run ();
 }

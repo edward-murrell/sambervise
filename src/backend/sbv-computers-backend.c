@@ -1,6 +1,9 @@
 #include "sbv-computers-backend.h"
+#include "../model/sbv-attr-format.h"
 #include "../sbv-error.h"
 #include "sbv-dn.h"
+#include "sbv-dnszone-backend.h"
+#include "../model/sbv-search.h"
 
 #include <ldap.h>
 #include <lber.h>
@@ -12,6 +15,42 @@
 #define UAC_WORKSTATION_TRUST_ACCT  0x1000
 
 /* ── List computers ─────────────────────────────────────────────────────── */
+
+/* Sets each computer's DNS state: whether its dNSHostName has an A or
+ * AAAA record. Computers without a dNSHostName count as not registered.
+ * Caller holds the LDAP lock. */
+static void
+mark_dns_registration (LDAP *ld, const char *base, GListStore *store)
+{
+  guint      n     = g_list_model_get_n_items (G_LIST_MODEL (store));
+  GPtrArray *hosts = g_ptr_array_new ();
+  for (guint i = 0; i < n; i++) {
+    SbvComputer *c = g_list_model_get_item (G_LIST_MODEL (store), i);
+    const char  *h = sbv_computer_get_dns_hostname (c);
+    if (h && *h) g_ptr_array_add (hosts, (gpointer) h);
+    g_object_unref (c);
+  }
+  g_ptr_array_add (hosts, NULL);
+
+  GHashTable *found = sbv_dns_hosts_with_address_locked (ld, base,
+                                                         (const char * const *) hosts->pdata);
+  for (guint i = 0; i < n; i++) {
+    SbvComputer *c = g_list_model_get_item (G_LIST_MODEL (store), i);
+    const char  *h = sbv_computer_get_dns_hostname (c);
+    gboolean     ok = FALSE;
+    if (h && *h) {
+      char *lower = g_ascii_strdown (h, -1);
+      gsize len   = strlen (lower);
+      if (len && lower[len - 1] == '.') lower[len - 1] = '\0';
+      ok = g_hash_table_contains (found, lower);
+      g_free (lower);
+    }
+    sbv_computer_set_dns_registered (c, ok ? 1 : 0);
+    g_object_unref (c);
+  }
+  g_hash_table_unref (found);
+  g_ptr_array_free (hosts, TRUE);
+}
 
 static void
 list_thread (GTask *task, gpointer source, gpointer task_data,
@@ -36,7 +75,7 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
     "description", "dNSHostName",
     "operatingSystem", "operatingSystemVersion", "operatingSystemServicePack",
     "userAccountControl", "pwdLastSet", "servicePrincipalName",
-    "memberOf", "primaryGroupID",
+    "memberOf", "primaryGroupID", "lastLogonTimestamp", "whenCreated",
     NULL
   };
 
@@ -93,6 +132,15 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
           g_ascii_strtoll (bv[0]->bv_val, NULL, 10));
       ldap_value_free_len (bv);
 
+      bv = ldap_get_values_len (ld, entry, "lastLogonTimestamp");
+      if (bv && bv[0])
+        sbv_computer_set_last_logon (computer, g_ascii_strtoll (bv[0]->bv_val, NULL, 10));
+      ldap_value_free_len (bv);
+      bv = ldap_get_values_len (ld, entry, "whenCreated");
+      if (bv && bv[0])
+        sbv_computer_set_created (computer, sbv_gentime_to_filetime (bv[0]->bv_val));
+      ldap_value_free_len (bv);
+
       /* servicePrincipalName — multi-valued */
       bv = ldap_get_values_len (ld, entry, "servicePrincipalName");
       if (bv) {
@@ -135,9 +183,8 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
             int cnt = ldap_count_values_len (av);
             char **sv = g_new0 (char *, cnt + 1);
             for (int j = 0; j < cnt; j++) {
-              sv[j] = g_utf8_validate (av[j]->bv_val, (gssize) av[j]->bv_len, NULL)
-                ? g_strndup (av[j]->bv_val, av[j]->bv_len)
-                : g_strdup_printf ("<binary %zu bytes>", av[j]->bv_len);
+              sv[j] = sbv_attr_value_text (aname, (const guint8 *) av[j]->bv_val,
+                                  av[j]->bv_len);
             }
             g_hash_table_insert (raw, g_strdup (aname), sv);
             ldap_value_free_len (av);
@@ -153,6 +200,7 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
     }
 
   ldap_msgfree (result);
+  mark_dns_registration (ld, base, store);
   sbv_connection_release_ldap (conn);
 
   g_task_return_pointer (task, store, g_object_unref);

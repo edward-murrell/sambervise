@@ -47,8 +47,10 @@ Bug fixes ship as a patch bump.
   with AND. Computers list has a Disabled toggle.
 - Expired comes from the computed 0x800000 flag, otherwise from
   `pwdLastSet` and the domain's `maxPwdAge`.
-- Deferred from #12: password age, stale computers (no logon in N days)
-  and missing DNS registration.
+- Done: Inactive and Old password on Users, Inactive and No DNS on
+  Computers, with a day count that defaults to 90. Inactive uses
+  lastLogonTimestamp, and whenCreated for accounts that never logged on.
+  No DNS looks for A or AAAA records in the AD-integrated zones.
 
 ### R3. Lockout status and unlock  *(DONE in 0.5.0)*
 - Done: lockout state, start and end time on the user pane, a "Locked"
@@ -65,8 +67,9 @@ Bug fixes ship as a patch bump.
 - Done: Remove and "Add to Group…" modify each group's `member`
   attribute. The picker hides groups the account is already in,
   including its primary group.
-- Open: primary groups outside the well-known RIDs show as "RID n".
-  Changing the primary group isn't supported yet.
+- Done: primary groups outside the well-known RIDs are looked up by SID
+  and named. The star button on a Member Of row makes that group
+  primary. Only global and universal security groups qualify.
 - Done: panels emit "membership-changed" and the window reloads the
   other side. A reload drops unsaved edits on the reloaded panel.
 
@@ -81,14 +84,16 @@ Bug fixes ship as a patch bump.
 ### R6. Editable raw LDAP attributes  *(partly done in 0.1.12)*
 - Done: per-attribute add, modify and delete in the Raw LDAP browser,
   saved as one batched modify.
-- Open: type-aware editors for multi-valued strings and integers.
-  Multi-valued attributes are still edited as one "; "-joined string.
-- Open: show `objectSid`, `objectGUID` and timestamps in readable form,
-  read-only.
+- Done: one entry per value, with add and remove buttons. Integer
+  attributes refuse non-numbers before saving.
+- Done: `objectSid`, `objectGUID` and other SID and GUID attributes are
+  decoded (`src/model/sbv-attr-format.c`) and read-only. Timestamps and
+  intervals get a readable note.
 
 ### R7. Arbitrary LDAP filter search  *(partly done in 0.1.12)*
 - Done: filter search box in the Raw LDAP browser (see #6 follow-ups).
-- Open: saved queries.
+- Done: saved filters in `~/.config/sambervise/queries.ini`
+  (`backend/sbv-queries.c`), from a menu beside the filter box.
 
 ### R8. Bulk operations  *(DONE in 0.7.0, replaces #11)*
 - Done: multi-select on the Users and Computers lists. Two or more
@@ -107,7 +112,7 @@ Bug fixes ship as a patch bump.
 - Done: copies memberOf, profile paths (username swapped by
   `sbv_user_template_path`), option bits in `SBV_USER_TEMPLATE_UAC_MASK`
   and accountExpires.
-- Open: a non-default primary group isn't copied. Unix attributes aren't
+- Done: a non-default primary group is copied. Unix attributes aren't
   copied, since uidNumber must be unique.
 
 ## Phase 3: DNS
@@ -128,8 +133,11 @@ Bug fixes ship as a patch bump.
   Domain or Forest partition, with the dNSProperty values, SOA and NS
   that `samba-tool dns zonecreate` writes. Delete zones by tree delete,
   except the domain's zone and `_msdcs`. Refuse deleting the last NS.
-- Open: create a PTR alongside a new A record, aging and scavenging
-  flags, and editing the SOA.
+- Done: a PTR alongside a new A or AAAA record, zone aging settings
+  (dNSProperty 0x10, 0x20 and 0x40), SOA editing, and a marker on
+  dynamic records.
+- Open: make a dynamic record static, or the reverse. Samba runs
+  scavenging only with "dns zone scavenging = yes".
 
 ## Phase 4: Domain-level policy and structure
 
@@ -147,8 +155,8 @@ Bug fixes ship as a patch bump.
   (`src/ui/sbv-pso-dialog.c`, `src/backend/sbv-pso-backend.c`). The
   R11 form is now `src/ui/sbv-policy-form.c`. The Users page shows each
   user's policy from `msDS-ResultantPSO`.
-- Not done: lockout end times in the Users page still use the domain
-  lockout duration for users under a fine-grained policy.
+- Done: lockout end times in the Users page use the user's resultant
+  policy's `msDS-LockoutDuration`, and fall back to the domain's.
 
 ### R13. Sites and subnets  *(DONE in 0.13.0)*
 - Start with a read-only view of which DC sits in which site.
@@ -476,6 +484,8 @@ Bug fixes ship as a patch bump.
 
 - ~~About page (already in `todo`)~~ *(DONE in 0.1.9: hamburger menu in
   header bar opens an `AdwAboutWindow`.)*
-- Krb default-ticket indication in profiles list. *(open, not on the roadmap)*
+- ~~Krb default-ticket indication in profiles list.~~ *(Done: the KRB tag
+  warns when the default cache has no valid TGT for the profile's realm.
+  `backend/sbv-krb.c`.)*
 - Should delete operations also offer a "move to recycle bin" path on AD DCs
   that have the AD Recycle Bin feature enabled? Decide as part of R18.

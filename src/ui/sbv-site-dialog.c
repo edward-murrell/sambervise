@@ -1,4 +1,5 @@
 #include "sbv-site-dialog.h"
+#include "sbv-message-dialog.h"
 #include "../backend/sbv-sites-backend.h"
 
 #include <adwaita.h>
@@ -224,7 +225,7 @@ on_delete_clicked (GtkButton *btn, gpointer user_data)
 
   char      *heading = g_strdup_printf ("Delete %s %s?",
                                         d->is_subnet ? "Subnet" : "Site", d->name);
-  GtkWidget *dlg     = adw_message_dialog_new (GTK_WINDOW (d->win), heading, body);
+  GtkWidget *dlg     = sbv_message_dialog_new (GTK_WINDOW (d->win), heading, body);
   g_free (heading);
   g_free (body);
   adw_message_dialog_add_responses (ADW_MESSAGE_DIALOG (dlg),

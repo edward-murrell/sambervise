@@ -17,6 +17,9 @@ typedef struct {
   char *dn;
   char *partition;   /* "Domain", "Forest" or "Legacy" */
   gboolean ad_zone;  /* the AD domain's zone or _msdcs.<forest>; never deleted */
+  gboolean aging;             /* stale dynamic records may be scavenged */
+  guint32  norefresh_hours;   /* 0 when the zone doesn't say */
+  guint32  refresh_hours;
 } SbvDnsZone;
 
 void sbv_dns_zone_free (SbvDnsZone *zone);
@@ -64,6 +67,27 @@ void       sbv_dns_zone_delete_async  (SbvConnection       *conn,
 gboolean   sbv_dns_zone_change_finish (SbvConnection  *conn,
                                        GAsyncResult   *result,
                                        GError        **error);
+
+/* Sets the zone's aging switch and its no-refresh and refresh intervals
+ * in hours. Finish with sbv_dns_zone_change_finish. */
+void       sbv_dns_zone_aging_async   (SbvConnection       *conn,
+                                       const char          *zone_dn,
+                                       gboolean             aging,
+                                       guint32              norefresh_hours,
+                                       guint32              refresh_hours,
+                                       GCancellable        *cancellable,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+
+/* Replaces the zone's SOA with the names and timers in `soa`. The
+ * serial in `soa` is ignored: the DC's current serial goes up by one.
+ * Finish with sbv_dns_record_change_finish. */
+void       sbv_dns_soa_update_async   (SbvConnection       *conn,
+                                       const char          *zone_dn,
+                                       const SbvDnsSoa     *soa,
+                                       GCancellable        *cancellable,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
 
 /* Lists the live records in the zone at `zone_dn`, sorted by name and
  * type. Deleted names are left out. The finish call returns a GPtrArray
@@ -118,5 +142,15 @@ void       sbv_dns_record_delete_async (SbvConnection       *conn,
 gboolean   sbv_dns_record_change_finish (SbvConnection  *conn,
                                          GAsyncResult   *result,
                                          GError        **error);
+
+struct ldap;
+
+/* Checks which of `hosts` (fully qualified names) have an A or AAAA record
+ * in an AD-integrated zone. Each name goes to the zone that is its
+ * longest suffix. Returns a set of the names that do, lower case.
+ * Synchronous: the caller holds the LDAP lock. */
+GHashTable *sbv_dns_hosts_with_address_locked (struct ldap        *ld,
+                                               const char         *base,
+                                               const char * const *hosts);
 
 G_END_DECLS

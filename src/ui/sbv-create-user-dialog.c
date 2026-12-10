@@ -267,13 +267,17 @@ copy_summary (SbvUser *t)
 
   const char * const *groups = sbv_user_get_member_of (t);
   guint ngroups = groups ? g_strv_length ((char **) groups) : 0;
+  gint  primary = sbv_user_get_primary_group_id (t);
+  const char *primary_note = (primary > 0 && primary != 513)
+    ? ", the primary group" : "";
 
   return g_strdup_printf (
-    "Copies from %s: the container, %u group%s, the Windows profile paths "
-    "and account options. Paths that contain \"%s\" or %%username%% get "
-    "the new username. The new account starts disabled with no password.",
+    "Copies from %s: the container, %u group%s%s, the Windows profile "
+    "paths and account options. Paths that contain \"%s\" or "
+    "%%username%% get the new username. The new account starts disabled "
+    "with no password.",
     name ? name : "the template", ngroups, ngroups == 1 ? "" : "s",
-    sam ? sam : "");
+    primary_note, sam ? sam : "");
 }
 
 /* Builds and presents the dialog. A non-NULL `template_user` selects copy

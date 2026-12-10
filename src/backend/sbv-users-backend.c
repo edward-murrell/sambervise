@@ -1,5 +1,7 @@
 #include "sbv-users-backend.h"
+#include "../model/sbv-attr-format.h"
 #include "../model/sbv-idmap-record.h"
+#include "../model/sbv-search.h"
 #include "../sbv-error.h"
 #include "sbv-dn.h"
 
@@ -57,6 +59,55 @@ read_domain_policy (LDAP *ld, const char *base,
   if (result) ldap_msgfree (result);
 }
 
+/* Lockout and password-age values from one policy, as negative intervals. */
+typedef struct {
+  gint64 lockout_duration;
+  gint64 max_pwd_age;
+} PolicyTimes;
+
+/* Reads msDS-LockoutDuration and msDS-MaximumPasswordAge from a
+ * fine-grained password policy. Any value it can't read, for example when
+ * the bind account can't see the policy, comes from `domain` instead.
+ * Returns a new struct. Caller holds the LDAP lock. */
+static PolicyTimes *
+read_pso_times (LDAP *ld, const char *dn, const PolicyTimes *domain)
+{
+  char          *attrs[] = { (char *) "msDS-LockoutDuration",
+                             (char *) "msDS-MaximumPasswordAge", NULL };
+  struct timeval tv      = { 30, 0 };
+  LDAPMessage   *result  = NULL;
+  PolicyTimes   *t       = g_new (PolicyTimes, 1);
+
+  *t = *domain;
+  int rc = ldap_search_ext_s (ld, dn, LDAP_SCOPE_BASE, "(objectClass=*)",
+                               attrs, 0, NULL, NULL, &tv, 1, &result);
+  if (rc == LDAP_SUCCESS) {
+    LDAPMessage *entry = ldap_first_entry (ld, result);
+    t->lockout_duration = entry_int64 (ld, entry, "msDS-LockoutDuration",
+                                       domain->lockout_duration);
+    t->max_pwd_age      = entry_int64 (ld, entry, "msDS-MaximumPasswordAge",
+                                       domain->max_pwd_age);
+  }
+  if (result) ldap_msgfree (result);
+  return t;
+}
+
+/* Returns the policy times for a user: those of `pso_dn` when set, read
+ * once and kept in `cache`, otherwise the domain's. Caller holds the LDAP
+ * lock. */
+static const PolicyTimes *
+user_policy_times (LDAP *ld, GHashTable *cache, const char *pso_dn,
+                   const PolicyTimes *domain)
+{
+  if (!pso_dn) return domain;
+  PolicyTimes *t = g_hash_table_lookup (cache, pso_dn);
+  if (!t) {
+    t = read_pso_times (ld, pso_dn, domain);
+    g_hash_table_insert (cache, g_strdup (pso_dn), t);
+  }
+  return t;
+}
+
 /* The current time as a Windows FILETIME (100 ns ticks since 1601). */
 static gint64
 filetime_now (void)
@@ -82,8 +133,11 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
 
   const char *base   = sbv_connection_get_base_dn (conn);
   const char *filter = "(&(objectClass=user)(!(objectClass=computer)))";
-  gint64 lockout_duration, max_pwd_age;
-  read_domain_policy (ld, base, &lockout_duration, &max_pwd_age);
+  PolicyTimes domain_times;
+  read_domain_policy (ld, base, &domain_times.lockout_duration,
+                      &domain_times.max_pwd_age);
+  GHashTable *pso_times = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                                 g_free, g_free);
   gint64 now              = filetime_now ();
   const char *attrs[] = {
     "distinguishedName", "sAMAccountName",
@@ -91,6 +145,7 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
     "mail", "description", "userAccountControl",
     "pwdLastSet", "accountExpires",
     "lockoutTime", "msDS-User-Account-Control-Computed",
+    "lastLogonTimestamp", "whenCreated",
     /* RFC2307 / POSIX */
     "uidNumber", "gidNumber", "loginShell", "unixHomeDirectory", "gecos",
     /* Windows profile */
@@ -111,6 +166,7 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
   if (rc != LDAP_SUCCESS) {
     sbv_connection_release_ldap (conn);
     if (result) ldap_msgfree (result);
+    g_hash_table_unref (pso_times);
     g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_LDAP,
                              "Search failed: %s", ldap_err2string (rc));
     return;
@@ -152,12 +208,16 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
 
       /* Lockout and password expiry. Samba's computed UAC flags are
        * authoritative when present, because they also apply fine-grained
-       * password policies. */
+       * password policies. The lockout end time and the fallback use the
+       * user's own policy when one applies. */
       {
+        const PolicyTimes *pol = user_policy_times (ld, pso_times,
+                                                    sbv_user_get_resultant_pso (user),
+                                                    &domain_times);
         gint64 lt       = entry_int64 (ld, entry, "lockoutTime", 0);
         gint64 computed = entry_int64 (ld, entry,
                                        "msDS-User-Account-Control-Computed", -1);
-        gint64 end      = sbv_user_lockout_end (lt, lockout_duration, now);
+        gint64 end      = sbv_user_lockout_end (lt, pol->lockout_duration, now);
         gboolean locked = (computed >= 0) ? (computed & UAC_LOCKOUT) != 0
                                           : end != 0;
 
@@ -171,7 +231,7 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
         } else {
           gint64 uac = entry_int64 (ld, entry, "userAccountControl", 0);
           gint64 pls = entry_int64 (ld, entry, "pwdLastSet", -1);
-          expired = sbv_user_password_expired (uac, pls, max_pwd_age, now);
+          expired = sbv_user_password_expired (uac, pls, pol->max_pwd_age, now);
         }
         sbv_user_set_password_expired (user, expired);
       }
@@ -179,6 +239,11 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
       bv = ldap_get_values_len (ld, entry, "pwdLastSet");
       if (bv && bv[0])
         sbv_user_set_pwd_last_set (user, g_ascii_strtoll (bv[0]->bv_val, NULL, 10));
+      ldap_value_free_len (bv);
+
+      sbv_user_set_last_logon (user, entry_int64 (ld, entry, "lastLogonTimestamp", 0));
+      bv = ldap_get_values_len (ld, entry, "whenCreated");
+      if (bv && bv[0]) sbv_user_set_created (user, sbv_gentime_to_filetime (bv[0]->bv_val));
       ldap_value_free_len (bv);
 
       bv = ldap_get_values_len (ld, entry, "accountExpires");
@@ -248,9 +313,8 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
             int cnt = ldap_count_values_len (av);
             char **sv = g_new0 (char *, cnt + 1);
             for (int j = 0; j < cnt; j++) {
-              sv[j] = g_utf8_validate (av[j]->bv_val, (gssize) av[j]->bv_len, NULL)
-                ? g_strndup (av[j]->bv_val, av[j]->bv_len)
-                : g_strdup_printf ("<binary %zu bytes>", av[j]->bv_len);
+              sv[j] = sbv_attr_value_text (aname, (const guint8 *) av[j]->bv_val,
+                                  av[j]->bv_len);
             }
             g_hash_table_insert (raw, g_strdup (aname), sv);
             ldap_value_free_len (av);
@@ -266,6 +330,7 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
     }
 
   ldap_msgfree (result);
+  g_hash_table_unref (pso_times);
   sbv_connection_release_ldap (conn);
 
   g_task_return_pointer (task, store, g_object_unref);

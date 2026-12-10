@@ -322,6 +322,86 @@ test_soa_build (void)
   g_bytes_unref (soa);
 }
 
+/* Checks one reverse target lookup. NULL `want_zone` expects none. */
+static void
+check_reverse (const char *addr, const char * const *zones,
+               const char *want_zone, const char *want_name)
+{
+  char *zone = NULL, *name = NULL;
+  gboolean ok = sbv_dns_reverse_target (addr, zones, &zone, &name);
+  g_assert_cmpint (ok, ==, want_zone != NULL);
+  g_assert_cmpstr (zone, ==, want_zone);
+  g_assert_cmpstr (name, ==, want_name);
+  g_free (zone);
+  g_free (name);
+}
+
+/* PTR placement: the longest covering zone wins. */
+static void
+test_reverse_target (void)
+{
+  const char *zones[] = { "example.com", "168.192.in-addr.arpa",
+                          "9.168.192.in-addr.arpa", "10.in-addr.arpa",
+                          "8.b.d.0.1.0.0.2.ip6.arpa", NULL };
+  check_reverse ("192.168.9.10", zones, "9.168.192.in-addr.arpa", "10");
+  check_reverse ("192.168.7.5",  zones, "168.192.in-addr.arpa",   "5.7");
+  check_reverse (" 10.1.2.3 ",   zones, "10.in-addr.arpa",        "3.2.1");
+  check_reverse ("172.16.0.1",   zones, NULL, NULL);
+  check_reverse ("2001:db8::1",  zones, "8.b.d.0.1.0.0.2.ip6.arpa",
+                 "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0");
+  check_reverse ("not-an-ip",    zones, NULL, NULL);
+}
+
+/* SOA edit keeps the header extras and changes the data and TTL. */
+static void
+test_soa_replace (void)
+{
+  GBytes *old = sbv_dns_soa_build ("dc1.example.com", "hostmaster.example.com",
+                                   7, 900, 600, 86400, 3600, 3600);
+  /* Mark the header so we can see it carried over. */
+  gsize   len = 0;
+  guint8 *raw = g_bytes_unref_to_data (old, &len);
+  raw[6] = 0x12;
+  raw[20] = 0x34;
+  old = g_bytes_new_take (raw, len);
+
+  SbvDnsSoa soa;
+  g_assert_true (sbv_dns_soa_parse (old, &soa));
+  g_assert_cmpstr (soa.mname, ==, "dc1.example.com");
+  g_assert_cmpstr (soa.rname, ==, "hostmaster.example.com");
+  g_assert_cmpuint (soa.serial, ==, 7);
+  g_assert_cmpuint (soa.expire, ==, 86400);
+  g_assert_cmpuint (soa.ttl, ==, 3600);
+
+  g_free (soa.rname);
+  soa.rname   = g_strdup ("admin.example.org.");
+  soa.serial  = 8;
+  soa.refresh = 1200;
+  soa.ttl     = 600;
+  GBytes *new_soa = sbv_dns_soa_replace (old, &soa);
+  g_assert_nonnull (new_soa);
+  sbv_dns_soa_clear (&soa);
+
+  const guint8 *n = g_bytes_get_data (new_soa, NULL);
+  g_assert_cmpuint (n[6], ==, 0x12);
+  g_assert_cmpuint (n[20], ==, 0x34);
+  g_assert_true (sbv_dns_soa_parse (new_soa, &soa));
+  g_assert_cmpstr (soa.rname, ==, "admin.example.org");
+  g_assert_cmpuint (soa.serial, ==, 8);
+  g_assert_cmpuint (soa.refresh, ==, 1200);
+  g_assert_cmpuint (soa.retry, ==, 600);
+  g_assert_cmpuint (soa.ttl, ==, 600);
+  sbv_dns_soa_clear (&soa);
+
+  soa.mname = g_strdup ("bad name");
+  soa.rname = g_strdup ("x.example.com");
+  g_assert_null (sbv_dns_soa_replace (old, &soa));
+  sbv_dns_soa_clear (&soa);
+
+  g_bytes_unref (new_soa);
+  g_bytes_unref (old);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -336,5 +416,7 @@ main (int argc, char *argv[])
   g_test_add_func ("/dns/txt",             test_txt);
   g_test_add_func ("/dns/zone-names",      test_zone_names);
   g_test_add_func ("/dns/soa-build",       test_soa_build);
+  g_test_add_func ("/dns/reverse-target", test_reverse_target);
+  g_test_add_func ("/dns/soa-replace", test_soa_replace);
   return g_test_run ();
 }

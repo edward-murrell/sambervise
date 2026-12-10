@@ -101,4 +101,39 @@ gboolean sbv_groups_set_mail_finish (SbvConnection *conn,
                                      GAsyncResult  *result,
                                      GError       **error);
 
+struct ldap;
+
+/* Returns the DN of the group whose RID in this domain is `rid`, or NULL
+ * when there isn't one. Synchronous: the caller holds the LDAP lock.
+ * Caller frees. */
+char     *sbv_groups_dn_for_rid_locked (struct ldap *ld,
+                                        const char  *base,
+                                        guint32      rid);
+
+/* Finds the group whose RID in this domain is `rid`, for naming a
+ * primary group that isn't one of the well-known ones. Returns a group
+ * with its DN, sAMAccountName and name set, or NULL with an error. */
+void      sbv_groups_lookup_rid_async  (SbvConnection       *conn,
+                                        gint64               rid,
+                                        GCancellable        *cancellable,
+                                        GAsyncReadyCallback  callback,
+                                        gpointer             user_data);
+SbvGroup *sbv_groups_lookup_rid_finish (SbvConnection *conn,
+                                        GAsyncResult  *result,
+                                        GError       **error);
+
+/* Makes `group_dn` the primary group of the user or computer at
+ * `object_dn` by setting its primaryGroupID to the group's RID. The
+ * object must already be a member of the group. Samba then drops the
+ * explicit membership in the new group and adds one to the old. */
+void     sbv_groups_set_primary_async  (SbvConnection       *conn,
+                                        const char          *object_dn,
+                                        const char          *group_dn,
+                                        GCancellable        *cancellable,
+                                        GAsyncReadyCallback  callback,
+                                        gpointer             user_data);
+gboolean sbv_groups_set_primary_finish (SbvConnection *conn,
+                                        GAsyncResult  *result,
+                                        GError       **error);
+
 G_END_DECLS

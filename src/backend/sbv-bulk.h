@@ -60,8 +60,9 @@ SbvBulkResult *sbv_bulk_run_finish (SbvConnection *conn,
 /* Copies settings from `template_user` onto the new user at `new_dn`:
  * account options (see sbv_user_template_uac), account expiry, the
  * Windows profile paths with the username swapped (see
- * sbv_user_template_path) and every group in its memberOf.
- * `total` counts the settings step plus one per group. */
+ * sbv_user_template_path), every group in its memberOf and, when it
+ * isn't Domain Users, its primary group. `total` counts the settings
+ * step, one per group and one for the primary group. */
 void           sbv_bulk_apply_user_template_async  (SbvConnection       *conn,
                                                     const char          *new_dn,
                                                     const char          *new_sam,

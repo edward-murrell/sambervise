@@ -59,4 +59,8 @@ char    **sbv_dn_path_components  (const char *dn,
  * frees. */
 char     *sbv_ldap_filter_escape  (const char *value);
 
+/* Escapes every byte of `data` as \xx, for matching a binary attribute
+ * such as objectSid in a search filter. Caller frees. */
+char     *sbv_ldap_filter_escape_binary (const guint8 *data, gsize len);
+
 G_END_DECLS

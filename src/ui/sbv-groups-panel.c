@@ -1,4 +1,6 @@
 #include "sbv-groups-panel.h"
+#include "../model/sbv-attr-format.h"
+#include "sbv-message-dialog.h"
 #include "sbv-move-dialog.h"
 #include "sbv-create-group-dialog.h"
 #include "../backend/sbv-groups-backend.h"
@@ -1293,8 +1295,7 @@ populate_raw_attrs (GtkWidget *box, GHashTable *attrs, int label_width)
   for (GList *l = keys; l; l = l->next) {
     const char  *attr   = l->data;
     char       **vals   = g_hash_table_lookup (attrs, attr);
-    char        *joined = (vals && vals[0]) ? g_strjoinv ("; ", vals)
-                                            : g_strdup ("\xe2\x80\x94");
+    char        *joined = sbv_attr_join_display (attr, vals);
     gtk_box_append (GTK_BOX (box), make_raw_attr_row (attr, joined, label_width));
     g_free (joined);
   }
@@ -1483,7 +1484,7 @@ on_rfc_save_clicked (GtkButton *btn, gpointer user_data)
   const char *builtin = (gid >= 0) ? sensitive_builtin_name (rid) : NULL;
   if (builtin) {
     GtkWindow *parent = GTK_WINDOW (gtk_widget_get_root (GTK_WIDGET (self)));
-    GtkWidget *dlg = adw_message_dialog_new (parent,
+    GtkWidget *dlg = sbv_message_dialog_new (parent,
         "Assign a gidNumber to a built-in group?", NULL);
     char *body = g_strdup_printf (
       "%s is a built-in group whose Samba idmap mapping is "
@@ -1496,7 +1497,7 @@ on_rfc_save_clicked (GtkButton *btn, gpointer user_data)
       "its own gidNumber and nest it inside %s, or use the rid idmap "
       "backend so no manual gidNumber is needed.",
       builtin, builtin);
-    adw_message_dialog_set_body (ADW_MESSAGE_DIALOG (dlg), body);
+    sbv_message_dialog_set_body (dlg, body);
     g_free (body);
     adw_message_dialog_add_response  (ADW_MESSAGE_DIALOG (dlg), "cancel", "_Cancel");
     adw_message_dialog_add_response  (ADW_MESSAGE_DIALOG (dlg), "save",   "_Save Anyway");

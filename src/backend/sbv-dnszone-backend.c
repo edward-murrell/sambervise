@@ -176,7 +176,7 @@ static void
 collect_zones (LDAP *ld, const char *container, const char *partition,
                GPtrArray *zones)
 {
-  char          *attrs[] = { (char *) "dc", NULL };
+  char          *attrs[] = { (char *) "dc", (char *) "dNSProperty", NULL };
   struct timeval tv      = { 30, 0 };
   LDAPMessage   *res     = NULL;
 
@@ -197,6 +197,16 @@ collect_zones (LDAP *ld, const char *container, const char *partition,
       z->dn        = g_strdup (dn);
       z->partition = g_strdup (partition);
       ldap_memfree (dn);
+      struct berval **pv = ldap_get_values_len (ld, e, "dNSProperty");
+      for (int i = 0; pv && pv[i]; i++) {
+        guint32 id, v;
+        if (!sbv_dns_prop_dword ((const guint8 *) pv[i]->bv_val, pv[i]->bv_len, &id, &v))
+          continue;
+        if (id == SBV_DNS_PROP_AGING)     z->aging = v != 0;
+        if (id == SBV_DNS_PROP_NOREFRESH) z->norefresh_hours = v;
+        if (id == SBV_DNS_PROP_REFRESH)   z->refresh_hours = v;
+      }
+      ldap_value_free_len (pv);
       g_ptr_array_add (zones, z);
     }
   }
@@ -329,6 +339,127 @@ sbv_dns_zones_list_finish (SbvConnection *conn, GAsyncResult *result, GError **e
 {
   (void) conn;
   return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+/* ── Address check for computers ────────────────────────────────────────── */
+
+#define DNS_TYPE_A    1
+#define DNS_TYPE_AAAA 28
+#define HOSTS_PER_SEARCH 50
+
+/* TRUE when a dnsNode entry holds a live A or AAAA record. */
+static gboolean
+node_has_address (LDAP *ld, LDAPMessage *entry)
+{
+  struct berval **tomb = ldap_get_values_len (ld, entry, "dNSTombstoned");
+  gboolean dead = tomb && tomb[0] && g_ascii_strncasecmp (tomb[0]->bv_val, "TRUE", 4) == 0;
+  ldap_value_free_len (tomb);
+  if (dead) return FALSE;
+
+  gboolean        found = FALSE;
+  struct berval **bv    = ldap_get_values_len (ld, entry, "dnsRecord");
+  for (int i = 0; bv && bv[i] && !found; i++) {
+    SbvDnsRecord *r = sbv_dns_record_parse ((const guint8 *) bv[i]->bv_val, bv[i]->bv_len);
+    if (r && (r->type == DNS_TYPE_A || r->type == DNS_TYPE_AAAA)) found = TRUE;
+    sbv_dns_record_free (r);
+  }
+  ldap_value_free_len (bv);
+  return found;
+}
+
+/* Searches one zone for the relative names in `rel` and adds the matching
+ * full names from `full` (same order) to `out` when the node has an
+ * address. Batches names so filters stay short. */
+static void
+check_zone_hosts (LDAP *ld, const char *zone_dn, GPtrArray *rel, GPtrArray *full,
+                  GHashTable *out)
+{
+  for (guint start = 0; start < rel->len; start += HOSTS_PER_SEARCH) {
+    GString *filter = g_string_new ("(&(objectClass=dnsNode)(|");
+    for (guint i = start; i < rel->len && i < start + HOSTS_PER_SEARCH; i++) {
+      char *esc = sbv_ldap_filter_escape (g_ptr_array_index (rel, i));
+      g_string_append_printf (filter, "(name=%s)", esc);
+      g_free (esc);
+    }
+    g_string_append (filter, "))");
+
+    char          *attrs[] = { (char *) "name", (char *) "dnsRecord",
+                               (char *) "dNSTombstoned", NULL };
+    struct timeval tv      = { 30, 0 };
+    LDAPMessage   *result  = NULL;
+    int rc = ldap_search_ext_s (ld, zone_dn, LDAP_SCOPE_ONELEVEL, filter->str,
+                                 attrs, 0, NULL, NULL, &tv, LDAP_NO_LIMIT, &result);
+    for (LDAPMessage *e = rc == LDAP_SUCCESS ? ldap_first_entry (ld, result) : NULL;
+         e; e = ldap_next_entry (ld, e)) {
+      struct berval **nv = ldap_get_values_len (ld, e, "name");
+      if (nv && nv[0] && node_has_address (ld, e)) {
+        for (guint i = 0; i < rel->len; i++)
+          if (g_ascii_strncasecmp (g_ptr_array_index (rel, i), nv[0]->bv_val, nv[0]->bv_len) == 0 &&
+              strlen (g_ptr_array_index (rel, i)) == nv[0]->bv_len)
+            g_hash_table_add (out, g_strdup (g_ptr_array_index (full, i)));
+      }
+      ldap_value_free_len (nv);
+    }
+    if (result) ldap_msgfree (result);
+    g_string_free (filter, TRUE);
+  }
+}
+
+GHashTable *
+sbv_dns_hosts_with_address_locked (LDAP *ld, const char *base,
+                                   const char * const *hosts)
+{
+  GHashTable *out = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  if (!hosts || !hosts[0]) return out;
+
+  char *forest = NULL, *host = NULL;
+  read_root_dse (ld, base, &forest, &host);
+  GPtrArray *zones = list_all_zones (ld, base, forest);
+  g_free (forest);
+  g_free (host);
+
+  /* Per zone: relative names and the full names they came from. */
+  GPtrArray **rel  = g_new0 (GPtrArray *, zones->len);
+  GPtrArray **full = g_new0 (GPtrArray *, zones->len);
+
+  for (guint h = 0; hosts[h]; h++) {
+    char *name = g_ascii_strdown (hosts[h], -1);
+    gsize n    = strlen (name);
+    if (n && name[n - 1] == '.') name[--n] = '\0';
+
+    gint  best = -1;
+    gsize best_len = 0;
+    for (guint z = 0; z < zones->len; z++) {
+      const char *zn = ((SbvDnsZone *) g_ptr_array_index (zones, z))->name;
+      gsize zl = strlen (zn);
+      if (zl < n && zl > best_len && name[n - zl - 1] == '.' &&
+          g_ascii_strcasecmp (name + n - zl, zn) == 0) {
+        best = z;
+        best_len = zl;
+      }
+    }
+    if (best >= 0) {
+      if (!rel[best]) {
+        rel[best]  = g_ptr_array_new_with_free_func (g_free);
+        full[best] = g_ptr_array_new_with_free_func (g_free);
+      }
+      g_ptr_array_add (rel[best], g_strndup (name, n - best_len - 1));
+      g_ptr_array_add (full[best], g_strdup (name));
+    }
+    g_free (name);
+  }
+
+  for (guint z = 0; z < zones->len; z++) {
+    if (!rel[z]) continue;
+    check_zone_hosts (ld, ((SbvDnsZone *) g_ptr_array_index (zones, z))->dn,
+                      rel[z], full[z], out);
+    g_ptr_array_unref (rel[z]);
+    g_ptr_array_unref (full[z]);
+  }
+  g_free (rel);
+  g_free (full);
+  g_ptr_array_unref (zones);
+  return out;
 }
 
 /* ── Zone create and delete ─────────────────────────────────────────────── */
@@ -960,6 +1091,190 @@ sbv_dns_record_delete_async (SbvConnection *conn, const char *zone_dn,
   d->type    = old->type;
   d->old_raw = g_bytes_ref (old->raw);
   start_change (conn, d, cancellable, callback, user_data);
+}
+
+/* Aging settings for the worker. */
+typedef struct {
+  char    *zone_dn;
+  guint32  values[3];   /* aging, no-refresh, refresh */
+} AgingData;
+
+/* Frees an AgingData. */
+static void
+aging_data_free (AgingData *d)
+{
+  g_free (d->zone_dn);
+  g_free (d);
+}
+
+/* Worker: swaps the zone's three aging properties for new ones in one
+ * modify. Runs on a GTask thread. */
+static void
+aging_thread (GTask *task, gpointer source, gpointer task_data,
+              GCancellable *cancellable)
+{
+  static const guint32 ids[3] = { SBV_DNS_PROP_AGING, SBV_DNS_PROP_NOREFRESH,
+                                  SBV_DNS_PROP_REFRESH };
+  SbvConnection *conn = SBV_CONNECTION (source);
+  AgingData     *d    = task_data;
+  (void) cancellable;
+
+  LDAP *ld = sbv_connection_acquire_ldap (conn);
+  if (!ld) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_CONNECTION, "Not connected");
+    return;
+  }
+
+  char          *attrs[] = { (char *) "dNSProperty", NULL };
+  struct timeval tv      = { 30, 0 };
+  LDAPMessage   *res     = NULL;
+  GError        *err     = NULL;
+  int rc = ldap_search_ext_s (ld, d->zone_dn, LDAP_SCOPE_BASE, "(objectClass=dnsZone)",
+                              attrs, 0, NULL, NULL, &tv, 0, &res);
+  LDAPMessage *e = rc == LDAP_SUCCESS ? ldap_first_entry (ld, res) : NULL;
+  if (!e) {
+    err = ldap_error (ld, rc == LDAP_SUCCESS ? LDAP_NO_SUCH_OBJECT : rc,
+                      "Couldn't read the zone");
+  } else {
+    struct berval **pv = ldap_get_values_len (ld, e, "dNSProperty");
+    GPtrArray *old = g_ptr_array_new ();
+    for (int i = 0; pv && pv[i]; i++) {
+      guint32 id, v;
+      if (sbv_dns_prop_dword ((const guint8 *) pv[i]->bv_val, pv[i]->bv_len, &id, &v) &&
+          (id == ids[0] || id == ids[1] || id == ids[2]))
+        g_ptr_array_add (old, pv[i]);
+    }
+    g_ptr_array_add (old, NULL);
+
+    GBytes        *nb[3];
+    struct berval  nbv[3];
+    struct berval *nv[4];
+    for (int i = 0; i < 3; i++) {
+      nb[i] = sbv_dns_prop_build_dword (ids[i], d->values[i]);
+      gsize n = 0;
+      nbv[i].bv_val = (char *) g_bytes_get_data (nb[i], &n);
+      nbv[i].bv_len = n;
+      nv[i] = &nbv[i];
+    }
+    nv[3] = NULL;
+
+    LDAPMod del = { LDAP_MOD_DELETE | LDAP_MOD_BVALUES, (char *) "dNSProperty",
+                    { .modv_bvals = (struct berval **) old->pdata } };
+    LDAPMod add = { LDAP_MOD_ADD    | LDAP_MOD_BVALUES, (char *) "dNSProperty",
+                    { .modv_bvals = nv } };
+    LDAPMod *mods[] = { old->len > 1 ? &del : &add, old->len > 1 ? &add : NULL, NULL };
+    rc = ldap_modify_ext_s (ld, d->zone_dn, mods, NULL, NULL);
+    if (rc != LDAP_SUCCESS) err = ldap_error (ld, rc, "Couldn't save the aging settings");
+
+    for (int i = 0; i < 3; i++) g_bytes_unref (nb[i]);
+    g_ptr_array_free (old, TRUE);
+    ldap_value_free_len (pv);
+  }
+  if (res) ldap_msgfree (res);
+  sbv_connection_release_ldap (conn);
+  if (err) g_task_return_error (task, err);
+  else     g_task_return_boolean (task, TRUE);
+}
+
+void
+sbv_dns_zone_aging_async (SbvConnection *conn, const char *zone_dn,
+                          gboolean aging, guint32 norefresh_hours,
+                          guint32 refresh_hours, GCancellable *cancellable,
+                          GAsyncReadyCallback callback, gpointer user_data)
+{
+  AgingData *d = g_new0 (AgingData, 1);
+  d->zone_dn   = g_strdup (zone_dn);
+  d->values[0] = aging ? 1 : 0;
+  d->values[1] = norefresh_hours;
+  d->values[2] = refresh_hours;
+  GTask *task = g_task_new (conn, cancellable, callback, user_data);
+  g_task_set_task_data (task, d, (GDestroyNotify) aging_data_free);
+  g_task_run_in_thread (task, aging_thread);
+  g_object_unref (task);
+}
+
+/* Owned copy of an SOA edit for the worker. */
+typedef struct {
+  char      *zone_dn;
+  SbvDnsSoa  soa;
+} SoaData;
+
+/* Frees an SoaData. */
+static void
+soa_data_free (SoaData *d)
+{
+  g_free (d->zone_dn);
+  sbv_dns_soa_clear (&d->soa);
+  g_free (d);
+}
+
+/* Worker: swaps the SOA for the edited one with the next serial. The old
+ * value is deleted by exact match, so a change made meanwhile by another
+ * tool makes this fail rather than be lost. Runs on a GTask thread. */
+static void
+soa_update_thread (GTask *task, gpointer source, gpointer task_data,
+                   GCancellable *cancellable)
+{
+  SbvConnection *conn = SBV_CONNECTION (source);
+  SoaData       *d    = task_data;
+  (void) cancellable;
+
+  LDAP *ld = sbv_connection_acquire_ldap (conn);
+  if (!ld) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_CONNECTION, "Not connected");
+    return;
+  }
+
+  GError *err = NULL;
+  GBytes *old = read_soa (ld, d->zone_dn);
+  guint32 serial = 0;
+  if (!old || !sbv_dns_soa_serial (old, &serial)) {
+    err = g_error_new (SBV_ERROR, SBV_ERROR_LDAP, "The zone has no SOA record to edit.");
+  } else {
+    d->soa.serial = serial + 1 ? serial + 1 : 1;
+    GBytes *new_soa = sbv_dns_soa_replace (old, &d->soa);
+    if (!new_soa) {
+      err = g_error_new (SBV_ERROR, SBV_ERROR_LDAP,
+                         "Enter the name server and contact as host names, "
+                         "such as dc1.example.com and hostmaster.example.com.");
+    } else {
+      gsize          ol = 0, nl = 0;
+      const guint8  *od = g_bytes_get_data (old, &ol);
+      const guint8  *nd = g_bytes_get_data (new_soa, &nl);
+      struct berval  obv = { ol, (char *) od }, nbv = { nl, (char *) nd };
+      struct berval *ov[] = { &obv, NULL }, *nv[] = { &nbv, NULL };
+      LDAPMod del = { LDAP_MOD_DELETE | LDAP_MOD_BVALUES, (char *) "dnsRecord", { .modv_bvals = ov } };
+      LDAPMod add = { LDAP_MOD_ADD    | LDAP_MOD_BVALUES, (char *) "dnsRecord", { .modv_bvals = nv } };
+      LDAPMod *mods[] = { &del, &add, NULL };
+      char *apex = sbv_dn_build ("DC", "@", d->zone_dn);
+      int   rc   = ldap_modify_ext_s (ld, apex, mods, NULL, NULL);
+      if (rc != LDAP_SUCCESS) err = ldap_error (ld, rc, "Couldn't save the SOA record");
+      g_free (apex);
+      g_bytes_unref (new_soa);
+    }
+  }
+  sbv_connection_release_ldap (conn);
+  if (old) g_bytes_unref (old);
+  if (err) g_task_return_error (task, err);
+  else     g_task_return_boolean (task, TRUE);
+}
+
+void
+sbv_dns_soa_update_async (SbvConnection *conn, const char *zone_dn,
+                          const SbvDnsSoa *soa, GCancellable *cancellable,
+                          GAsyncReadyCallback callback, gpointer user_data)
+{
+  SoaData *d = g_new0 (SoaData, 1);
+  d->zone_dn = g_strdup (zone_dn);
+  d->soa     = *soa;
+  d->soa.mname = g_strdup (soa->mname);
+  d->soa.rname = g_strdup (soa->rname);
+  GTask *task = g_task_new (conn, cancellable, callback, user_data);
+  g_task_set_task_data (task, d, (GDestroyNotify) soa_data_free);
+  g_task_run_in_thread (task, soa_update_thread);
+  g_object_unref (task);
 }
 
 gboolean

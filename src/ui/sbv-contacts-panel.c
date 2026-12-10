@@ -1,4 +1,5 @@
 #include "sbv-contacts-panel.h"
+#include "../model/sbv-attr-format.h"
 #include "sbv-move-dialog.h"
 #include "sbv-create-contact-dialog.h"
 #include "../backend/sbv-contacts-backend.h"
@@ -644,8 +645,7 @@ populate_raw_attrs (GtkWidget *box, GHashTable *attrs, int label_width)
   for (GList *l = keys; l; l = l->next) {
     const char  *attr   = l->data;
     char       **vals   = g_hash_table_lookup (attrs, attr);
-    char        *joined = (vals && vals[0]) ? g_strjoinv ("; ", vals)
-                                            : g_strdup ("\xe2\x80\x94");
+    char        *joined = sbv_attr_join_display (attr, vals);
     gtk_box_append (GTK_BOX (box), make_raw_attr_row (attr, joined, label_width));
     g_free (joined);
   }

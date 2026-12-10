@@ -88,6 +88,43 @@ test_user_order (void)
   g_object_unref (store);
 }
 
+#define DAY (86400LL * 10000000LL)
+
+/* Inactive: by last logon, or by age when there has been no logon. */
+static void
+test_inactive (void)
+{
+  gint64 now = 134413532870703280LL;
+  g_assert_true  (sbv_search_inactive (now - 100 * DAY, 0, now, 90));
+  g_assert_false (sbv_search_inactive (now - 10 * DAY,  0, now, 90));
+  /* Never logged on: only once the account is old enough. */
+  g_assert_true  (sbv_search_inactive (0, now - 100 * DAY, now, 90));
+  g_assert_false (sbv_search_inactive (0, now - 5 * DAY,   now, 90));
+  /* Nothing known: not shown. */
+  g_assert_false (sbv_search_inactive (0, 0, now, 90));
+}
+
+/* Old password: 0 means "must change", which doesn't count. */
+static void
+test_old_password (void)
+{
+  gint64 now = 134413532870703280LL;
+  g_assert_true  (sbv_search_old_password (now - 200 * DAY, now, 90));
+  g_assert_false (sbv_search_old_password (now - 30 * DAY,  now, 90));
+  g_assert_false (sbv_search_old_password (0,               now, 90));
+}
+
+/* Generalized time converts to the same FILETIME the DC would store. */
+static void
+test_gentime (void)
+{
+  /* 2026-12-10 05:14:47 UTC, from a lockoutTime seen on the demo DC. */
+  g_assert_cmpint (sbv_gentime_to_filetime ("20261210051447.0Z"), ==,
+                   134413532870000000LL);
+  g_assert_cmpint (sbv_gentime_to_filetime ("junk"), ==, 0);
+  g_assert_cmpint (sbv_gentime_to_filetime (NULL), ==, 0);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -97,5 +134,8 @@ main (int argc, char *argv[])
   g_test_add_func ("/search/name-compare", test_name_compare);
   g_test_add_func ("/user/order", test_user_order);
   g_test_add_func ("/user/password-expired", test_password_expired);
+  g_test_add_func ("/search/inactive", test_inactive);
+  g_test_add_func ("/search/old-password", test_old_password);
+  g_test_add_func ("/search/gentime", test_gentime);
   return g_test_run ();
 }

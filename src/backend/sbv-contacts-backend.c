@@ -1,4 +1,5 @@
 #include "sbv-contacts-backend.h"
+#include "../model/sbv-attr-format.h"
 #include "../sbv-error.h"
 #include "sbv-dn.h"
 
@@ -114,9 +115,8 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
             int cnt = ldap_count_values_len (av);
             char **sv = g_new0 (char *, cnt + 1);
             for (int j = 0; j < cnt; j++) {
-              sv[j] = g_utf8_validate (av[j]->bv_val, (gssize) av[j]->bv_len, NULL)
-                ? g_strndup (av[j]->bv_val, av[j]->bv_len)
-                : g_strdup_printf ("<binary %zu bytes>", av[j]->bv_len);
+              sv[j] = sbv_attr_value_text (aname, (const guint8 *) av[j]->bv_val,
+                                  av[j]->bv_len);
             }
             g_hash_table_insert (raw, g_strdup (aname), sv);
             ldap_value_free_len (av);

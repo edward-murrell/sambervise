@@ -12,6 +12,7 @@
 #include "sbv-repl-panel.h"
 #include "sbv-dns-panel.h"
 #include "../backend/sbv-idmap-hints.h"
+#include "../backend/sbv-krb.h"
 
 #include <krb5.h>
 
@@ -243,6 +244,11 @@ make_profile_row (SbvWindow *self, SbvProfile *profile, SbvProfile *active)
   gtk_widget_add_css_class (auth_lbl, "caption");
   gtk_widget_add_css_class (auth_lbl, "dim-label");
   gtk_box_append (GTK_BOX (box), auth_lbl);
+  if (sbv_profile_get_auth_type (profile) == SBV_AUTH_KERBEROS) {
+    g_object_set_data (G_OBJECT (row), "sbv-krb-label", auth_lbl);
+    g_object_set_data_full (G_OBJECT (row), "sbv-krb-realm",
+        sbv_krb_realm_for_base_dn (sbv_profile_get_base_dn (profile)), g_free);
+  }
 
   GtkWidget *edit_btn = gtk_button_new_from_icon_name ("document-edit-symbolic");
   gtk_widget_set_tooltip_text (edit_btn, "Edit connection");
@@ -263,6 +269,79 @@ make_profile_row (SbvWindow *self, SbvProfile *profile, SbvProfile *active)
   return row;
 }
 
+/* Sets a Kerberos profile's KRB tag from the default ticket cache: plain
+ * with a valid ticket for the profile's realm, a warning otherwise. The
+ * tooltip says which. */
+static void
+update_krb_tag (GtkWidget *label, const char *realm)
+{
+  char       *princ   = NULL;
+  gint64      expires = 0;
+  SbvKrbState state   = sbv_krb_ticket_state (realm, &princ, &expires);
+  char       *when    = NULL;
+  if (expires) {
+    GDateTime *dt = g_date_time_new_from_unix_local (expires);
+    when = dt ? g_date_time_format (dt, "%Y-%m-%d %H:%M") : NULL;
+    if (dt) g_date_time_unref (dt);
+  }
+
+  char *tip = NULL;
+  switch (state) {
+    case SBV_KRB_OK:
+      tip = g_strdup_printf ("Kerberos ticket for %s, valid until %s",
+                             princ ? princ : "?", when ? when : "?");
+      break;
+    case SBV_KRB_EXPIRED:
+      tip = g_strdup_printf ("The Kerberos ticket for %s expired at %s. Run kinit again.",
+                             princ ? princ : "?", when ? when : "?");
+      break;
+    case SBV_KRB_OTHER_REALM:
+      tip = g_strdup_printf ("The Kerberos ticket is for %s, not the %s realm. "
+                             "Run kinit for an account in %s.",
+                             princ ? princ : "?", realm, realm);
+      break;
+    case SBV_KRB_NONE:
+    default:
+      tip = realm
+        ? g_strdup_printf ("No Kerberos ticket. Run kinit for an account in %s.", realm)
+        : g_strdup ("No Kerberos ticket. Run kinit before connecting.");
+      break;
+  }
+  gtk_widget_set_tooltip_text (label, tip);
+  if (state == SBV_KRB_OK) {
+    gtk_widget_remove_css_class (label, "warning");
+    gtk_widget_add_css_class (label, "dim-label");
+  } else {
+    gtk_widget_remove_css_class (label, "dim-label");
+    gtk_widget_add_css_class (label, "warning");
+  }
+  g_free (tip);
+  g_free (when);
+  g_free (princ);
+}
+
+/* Refreshes the KRB tag on every Kerberos profile row. */
+static void
+update_krb_tags (SbvWindow *self)
+{
+  GtkListBoxRow *row;
+  for (int i = 0; (row = gtk_list_box_get_row_at_index (self->profiles_list, i)); i++) {
+    GtkWidget *label = g_object_get_data (G_OBJECT (row), "sbv-krb-label");
+    if (label)
+      update_krb_tag (label, g_object_get_data (G_OBJECT (row), "sbv-krb-realm"));
+  }
+}
+
+/* The window gained focus: the user may have run kinit meanwhile. */
+static void
+on_window_active (GObject *obj, GParamSpec *pspec, gpointer user_data)
+{
+  (void) pspec;
+  (void) user_data;
+  if (gtk_window_is_active (GTK_WINDOW (obj)))
+    update_krb_tags (SBV_WINDOW (obj));
+}
+
 static void
 rebuild_profiles_list (SbvWindow *self)
 {
@@ -279,6 +358,7 @@ rebuild_profiles_list (SbvWindow *self)
                           make_profile_row (self, p, self->active_profile));
     g_object_unref (p);
   }
+  update_krb_tags (self);
 }
 
 /* ── Kerberos connect callback ──────────────────────────────────────────── */
@@ -719,6 +799,7 @@ static void
 sbv_window_init (SbvWindow *self)
 {
   gtk_widget_init_template (GTK_WIDGET (self));
+  g_signal_connect (self, "notify::is-active", G_CALLBACK (on_window_active), NULL);
   /* Nothing to reload until a connection is made. */
   gtk_widget_action_set_enabled (GTK_WIDGET (self), "win.refresh", FALSE);
 

@@ -12,10 +12,12 @@ set(TEST_COMMON
     ${CMAKE_SOURCE_DIR}/src/model/sbv-idmap-record.c
     ${CMAKE_SOURCE_DIR}/src/model/sbv-mail.c
     ${CMAKE_SOURCE_DIR}/src/model/sbv-repl.c
+    ${CMAKE_SOURCE_DIR}/src/model/sbv-attr-format.c
     ${CMAKE_SOURCE_DIR}/src/backend/sbv-dn.c
+    ${CMAKE_SOURCE_DIR}/src/backend/sbv-queries.c
 )
 
-foreach(T users groups computers contacts ous dn search domain dns sites idmap-record repl)
+foreach(T users groups computers contacts ous dn search domain dns sites idmap-record repl attr queries)
     add_executable(test-${T} test-${T}.c ${TEST_COMMON})
     target_include_directories(test-${T} PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(test-${T} PRIVATE
@@ -43,3 +45,13 @@ target_link_libraries(test-idmap PRIVATE
     ${LBER_LIB}
 )
 add_test(NAME idmap COMMAND test-idmap)
+
+# krb test reads and writes a temporary credential cache.
+add_executable(test-krb
+    test-krb.c
+    ${CMAKE_SOURCE_DIR}/src/backend/sbv-krb.c
+    ${CMAKE_SOURCE_DIR}/src/backend/sbv-dn.c
+)
+target_include_directories(test-krb PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test-krb PRIVATE PkgConfig::GTK4 PkgConfig::KRB5)
+add_test(NAME krb COMMAND test-krb)

@@ -1,4 +1,6 @@
 #include "sbv-users-panel.h"
+#include "../model/sbv-attr-format.h"
+#include "sbv-message-dialog.h"
 #include "sbv-move-dialog.h"
 #include "sbv-member-of.h"
 #include "sbv-bulk-ui.h"
@@ -28,6 +30,10 @@ struct _SbvUsersPanel {
   GtkWidget     *disabled_toggle;  /* show only disabled accounts */
   GtkWidget     *locked_toggle;    /* show only locked-out accounts */
   GtkWidget     *expired_toggle;   /* show only expired passwords */
+  GtkWidget     *inactive_toggle;  /* show only accounts with no recent logon */
+  GtkWidget     *oldpw_toggle;     /* show only passwords older than the days */
+  GtkWidget     *days_spin;        /* days used by the two toggles above */
+  GtkWidget     *activity_label;   /* last logon and password age */
   GtkWidget     *list_box;
   GtkWidget     *spinner;
 
@@ -276,6 +282,23 @@ update_lockout_display (SbvUsersPanel *self, SbvUser *user)
   g_string_free (msg, TRUE);
 }
 
+/* Describes when the user last logged on and set a password. Caller
+ * frees. */
+static char *
+activity_text (SbvUser *user)
+{
+  gint64 logon = sbv_user_get_last_logon (user);
+  gint64 pwd   = sbv_user_get_pwd_last_set (user);
+  char  *l = logon > 0 ? format_filetime (logon) : g_strdup ("never");
+  char  *p = pwd > 0   ? format_filetime (pwd)
+           : pwd == 0  ? g_strdup ("must change at next logon")
+                       : g_strdup ("unknown");
+  char  *t = g_strdup_printf ("Last logon %s. Password set %s.", l, p);
+  g_free (l);
+  g_free (p);
+  return t;
+}
+
 /* Unlock completion: show the error, or reload so the list and pane show
  * the cleared lockout. */
 static void
@@ -335,6 +358,16 @@ filter_func (GtkListBoxRow *row, gpointer user_data)
   if (toggle_on (self->expired_toggle) && !sbv_user_get_password_expired (user))
     return FALSE;
 
+  guint  days = (guint) gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (self->days_spin));
+  gint64 now  = sbv_filetime_now ();
+  if (toggle_on (self->inactive_toggle) &&
+      !sbv_search_inactive (sbv_user_get_last_logon (user),
+                            sbv_user_get_created (user), now, days))
+    return FALSE;
+  if (toggle_on (self->oldpw_toggle) &&
+      !sbv_search_old_password (sbv_user_get_pwd_last_set (user), now, days))
+    return FALSE;
+
   const char *fields[] = {
     sbv_user_get_display_name (user),
     sbv_user_get_cn (user),
@@ -363,6 +396,14 @@ on_filter_toggled (GtkToggleButton *button, gpointer user_data)
   (void) button;
   gtk_list_box_invalidate_filter (GTK_LIST_BOX (self->list_box));
   refresh_bulk_count (self);
+}
+
+/* Re-runs the list filter when the day count changes. */
+static void
+on_days_changed (GtkSpinButton *spin, gpointer user_data)
+{
+  (void) spin;
+  on_filter_toggled (NULL, user_data);
 }
 
 /* Makes one filter toggle and adds it to the filter bar. */
@@ -403,6 +444,11 @@ load_user_into_detail (SbvUsersPanel *self, SbvUser *user)
   gtk_check_button_set_active (GTK_CHECK_BUTTON (self->enabled_check),
                                 sbv_user_get_enabled (user));
   update_lockout_display (self, user);
+  {
+    char *t = activity_text (user);
+    gtk_label_set_text (GTK_LABEL (self->activity_label), t);
+    g_free (t);
+  }
   sbv_member_of_set (SBV_MEMBER_OF (self->member_of), self->conn,
                      sbv_user_get_dn (user), sbv_user_get_member_of (user),
                      sbv_user_get_primary_group_id (user));
@@ -1537,8 +1583,7 @@ populate_raw_attrs (GtkWidget *box, GHashTable *attrs, int label_width)
   for (GList *l = keys; l; l = l->next) {
     const char  *attr   = l->data;
     char       **vals   = g_hash_table_lookup (attrs, attr);
-    char        *joined = (vals && vals[0]) ? g_strjoinv ("; ", vals)
-                                            : g_strdup ("\xe2\x80\x94");
+    char        *joined = sbv_attr_join_display (attr, vals);
     gtk_box_append (GTK_BOX (box), make_raw_attr_row (attr, joined, label_width));
     g_free (joined);
   }
@@ -1740,7 +1785,7 @@ on_bulk_done (GObject *source, GAsyncResult *result, gpointer user_data)
   set_bulk_busy (self, FALSE);
   if (!r) {
     GtkWidget *win = gtk_widget_get_ancestor (GTK_WIDGET (self), GTK_TYPE_WINDOW);
-    GtkWidget *dlg = adw_message_dialog_new (win ? GTK_WINDOW (win) : NULL,
+    GtkWidget *dlg = sbv_message_dialog_new (win ? GTK_WINDOW (win) : NULL,
                                              "Couldn't start", err->message);
     adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "close", "_Close");
     gtk_window_present (GTK_WINDOW (dlg));
@@ -2124,6 +2169,28 @@ sbv_users_panel_init (SbvUsersPanel *self)
                                                "Show only accounts whose password has expired");
     gtk_box_append (GTK_BOX (left_box), filter_bar);
 
+    /* Second row: filters that use a day count. */
+    GtkWidget *age_bar = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_bottom (age_bar, 6);
+    gtk_widget_set_margin_start  (age_bar, 8);
+    gtk_widget_set_margin_end    (age_bar, 8);
+    self->inactive_toggle = add_filter_toggle (self, age_bar, "Inactive",
+        "Show only accounts with no logon in the number of days given. "
+        "Accounts that never logged on show once they are that old. The "
+        "logon time replicates, so it can lag by up to two weeks.");
+    self->oldpw_toggle    = add_filter_toggle (self, age_bar, "Old password",
+        "Show only accounts whose password is older than the number of days given");
+    self->days_spin = gtk_spin_button_new_with_range (1, 3650, 1);
+    gtk_spin_button_set_value (GTK_SPIN_BUTTON (self->days_spin), 90);
+    gtk_widget_set_tooltip_text (self->days_spin,
+        "Days used by the Inactive and Old password filters");
+    g_signal_connect (self->days_spin, "value-changed", G_CALLBACK (on_days_changed), self);
+    gtk_box_append (GTK_BOX (age_bar), self->days_spin);
+    GtkWidget *days_lbl = gtk_label_new ("days");
+    gtk_widget_add_css_class (days_lbl, "dim-label");
+    gtk_box_append (GTK_BOX (age_bar), days_lbl);
+    gtk_box_append (GTK_BOX (left_box), age_bar);
+
     gtk_box_append (GTK_BOX (left_box),
                     gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
 
@@ -2274,6 +2341,14 @@ sbv_users_panel_init (SbvUsersPanel *self)
     gtk_widget_set_margin_start (self->unlock_error, 148);
     gtk_widget_set_visible (self->unlock_error, FALSE);
     gtk_box_append (GTK_BOX (form), self->unlock_error);
+
+    self->activity_label = gtk_label_new ("");
+    gtk_label_set_xalign (GTK_LABEL (self->activity_label), 0);
+    gtk_label_set_wrap (GTK_LABEL (self->activity_label), TRUE);
+    gtk_widget_set_tooltip_text (self->activity_label,
+        "From lastLogonTimestamp, which replicates and can lag the real last "
+        "logon by up to two weeks.");
+    gtk_box_append (GTK_BOX (form), make_field_row ("Activity", self->activity_label));
 
     /* Save button + error */
     GtkWidget *save_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);

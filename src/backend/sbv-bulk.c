@@ -1,5 +1,6 @@
 #include "sbv-bulk.h"
 #include "sbv-dn.h"
+#include "sbv-groups-backend.h"
 #include "../sbv-error.h"
 
 #include <ldap.h>
@@ -356,6 +357,8 @@ typedef struct {
   gint64  template_uac;
   gint64  account_expires;
   char  **groups;
+  gint    primary_rid;     /* template's primary group, -1 when default */
+  char   *base;            /* domain base DN, for RID lookups */
 } TemplateData;
 
 /* Frees a template payload. */
@@ -367,6 +370,7 @@ template_data_free (TemplateData *d)
   g_free (d->home_drive);
   g_free (d->script_path);
   g_free (d->profile_path);
+  g_free (d->base);
   g_strfreev (d->groups);
   g_free (d);
 }
@@ -442,8 +446,52 @@ add_to_group (LDAP *ld, const char *group_dn, const char *member_dn)
   return ldap_modify_ext_s (ld, group_dn, mods, NULL, NULL);
 }
 
-/* Worker: applies the settings, then joins each group. Runs on a GTask
- * thread. */
+#define RID_DOMAIN_USERS 513
+
+/* Gives the new user the template's primary group: joins it, sets
+ * primaryGroupID, then leaves Domain Users when the template isn't an
+ * explicit member of it. Samba adds that membership when the primary
+ * group moves away from Domain Users. Returns an LDAP result code, with
+ * `what` naming the step that failed. Caller holds the LDAP lock. */
+static int
+apply_primary_group (LDAP *ld, TemplateData *d, const char **what)
+{
+  *what = "Primary group";
+  char *pg_dn = sbv_groups_dn_for_rid_locked (ld, d->base, (guint32) d->primary_rid);
+  if (!pg_dn) return LDAP_NO_SUCH_OBJECT;
+
+  int rc = add_to_group (ld, pg_dn, d->new_dn);
+  if (rc == LDAP_TYPE_OR_VALUE_EXISTS) rc = LDAP_SUCCESS;
+  if (rc == LDAP_SUCCESS) {
+    char     rid_text[16];
+    g_snprintf (rid_text, sizeof rid_text, "%d", d->primary_rid);
+    char    *vals[] = { rid_text, NULL };
+    LDAPMod  mod    = { LDAP_MOD_REPLACE, (char *) "primaryGroupID",
+                        { .modv_strvals = vals } };
+    LDAPMod *mods[] = { &mod, NULL };
+    rc = ldap_modify_ext_s (ld, d->new_dn, mods, NULL, NULL);
+  }
+  g_free (pg_dn);
+  if (rc != LDAP_SUCCESS) return rc;
+
+  char *du_dn = sbv_groups_dn_for_rid_locked (ld, d->base, RID_DOMAIN_USERS);
+  gboolean keep = FALSE;
+  for (char **g = d->groups; du_dn && *g; g++)
+    if (sbv_dn_equal (*g, du_dn)) keep = TRUE;
+  if (du_dn && !keep) {
+    *what = "Leaving Domain Users";
+    char    *vals[] = { d->new_dn, NULL };
+    LDAPMod  mod    = { LDAP_MOD_DELETE, (char *) "member", { .modv_strvals = vals } };
+    LDAPMod *mods[] = { &mod, NULL };
+    rc = ldap_modify_ext_s (ld, du_dn, mods, NULL, NULL);
+    if (rc == LDAP_NO_SUCH_ATTRIBUTE) rc = LDAP_SUCCESS;
+  }
+  g_free (du_dn);
+  return rc;
+}
+
+/* Worker: applies the settings, then joins each group, then sets the
+ * primary group. Runs on a GTask thread. */
 static void
 template_thread (GTask *task, gpointer source, gpointer task_data,
                  GCancellable *cancellable)
@@ -460,7 +508,8 @@ template_thread (GTask *task, gpointer source, gpointer task_data,
     return;
   }
 
-  SbvBulkResult *r = result_new (1 + g_strv_length (d->groups));
+  gboolean       primary = d->primary_rid > 0 && d->primary_rid != RID_DOMAIN_USERS;
+  SbvBulkResult *r = result_new (1 + g_strv_length (d->groups) + (primary ? 1 : 0));
 
   int rc = apply_settings (ld, d);
   if (rc == LDAP_SUCCESS) {
@@ -476,6 +525,18 @@ template_thread (GTask *task, gpointer source, gpointer task_data,
     rc = add_to_group (ld, *g, d->new_dn);
     if (rc == LDAP_SUCCESS || rc == LDAP_TYPE_OR_VALUE_EXISTS) r->succeeded++;
     else result_fail (r, *g, ldap_message (ld, rc));
+  }
+
+  if (primary) {
+    const char *what = NULL;
+    rc = apply_primary_group (ld, d, &what);
+    if (rc == LDAP_SUCCESS) {
+      r->succeeded++;
+    } else {
+      char *why = ldap_message (ld, rc);
+      result_fail (r, d->new_dn, g_strdup_printf ("%s: %s", what, why));
+      g_free (why);
+    }
   }
   sbv_connection_release_ldap (conn);
 
@@ -503,6 +564,8 @@ sbv_bulk_apply_user_template_async (SbvConnection       *conn,
   d->account_expires = sbv_user_get_account_expires (template_user);
   d->groups          = g_strdupv ((char **) sbv_user_get_member_of (template_user));
   if (!d->groups) d->groups = g_new0 (char *, 1);
+  d->primary_rid     = sbv_user_get_primary_group_id (template_user);
+  d->base            = g_strdup (sbv_connection_get_base_dn (conn));
 
   GTask *task = g_task_new (conn, cancellable, callback, user_data);
   g_task_set_task_data (task, d, (GDestroyNotify) template_data_free);

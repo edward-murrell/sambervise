@@ -1,4 +1,5 @@
 #include "sbv-pso-dialog.h"
+#include "sbv-message-dialog.h"
 #include "sbv-policy-form.h"
 #include "../backend/sbv-pso-backend.h"
 #include "../backend/sbv-users-backend.h"
@@ -578,7 +579,7 @@ on_delete_clicked (GtkButton *btn, gpointer user_data)
   char      *body = g_strdup_printf (
     "Accounts under \"%s\" will fall back to the next policy, or the domain policy.",
     d->original->name ? d->original->name : "");
-  GtkWidget *dlg  = adw_message_dialog_new (GTK_WINDOW (d->win),
+  GtkWidget *dlg  = sbv_message_dialog_new (GTK_WINDOW (d->win),
                                             "Delete Password Policy?", body);
   g_free (body);
   adw_message_dialog_add_responses (ADW_MESSAGE_DIALOG (dlg),

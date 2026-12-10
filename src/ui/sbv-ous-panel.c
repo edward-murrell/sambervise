@@ -1,4 +1,5 @@
 #include "sbv-ous-panel.h"
+#include "../model/sbv-attr-format.h"
 #include "sbv-ou-row.h"
 #include "sbv-create-ou-dialog.h"
 #include "sbv-move-dialog.h"
@@ -143,7 +144,7 @@ populate_raw_attrs (GtkWidget *box, GHashTable *attrs)
   GList *keys = g_list_sort (g_hash_table_get_keys (attrs), (GCompareFunc) g_strcmp0);
   for (GList *l = keys; l; l = l->next) {
     char **vals   = g_hash_table_lookup (attrs, l->data);
-    char  *joined = (vals && vals[0]) ? g_strjoinv ("; ", vals) : g_strdup ("-");
+    char  *joined = sbv_attr_join_display (l->data, vals);
     gtk_box_append (GTK_BOX (box), make_raw_attr_row (l->data, joined));
     g_free (joined);
   }

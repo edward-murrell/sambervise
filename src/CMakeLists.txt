@@ -41,9 +41,12 @@ add_executable(sambervise
     model/sbv-idmap-record.c
     model/sbv-mail.c
     model/sbv-repl.c
+    model/sbv-attr-format.c
     backend/sbv-connection.c
     backend/sbv-dns.c
     backend/sbv-profiles.c
+    backend/sbv-queries.c
+    backend/sbv-krb.c
     backend/sbv-users-backend.c
     backend/sbv-groups-backend.c
     backend/sbv-computers-backend.c
@@ -85,6 +88,7 @@ add_executable(sambervise
     ui/sbv-move-dialog.c
     ui/sbv-member-of.c
     ui/sbv-bulk-ui.c
+    ui/sbv-message-dialog.c
     ${GRESOURCE_C}
 )
 

@@ -67,6 +67,8 @@ tests/
 - `backend/sbv-connection.c` — LDAP connection lifecycle; holds `LDAP*` under a `GMutex`; exposes `acquire_ldap`/`release_ldap` for thread-safe use by other backends
 - `backend/sbv-dns.c` — async DNS SRV discovery via `GResolver`; returns a `GListStore<SbvDcTarget>` (private GObject wrapper around `GSrvTarget`)
 - `backend/sbv-profiles.c` — load/save/upsert/remove `SbvProfile` objects using `GKeyFile`
+- `backend/sbv-queries.c` — saved Raw LDAP filters in `~/.config/sambervise/queries.ini`
+- `backend/sbv-krb.c` — reads the default Kerberos credential cache to tell whether there is a valid ticket for a realm (works with MIT and Heimdal)
 - `backend/sbv-users-backend.c` — user LDAP operations (list, enable/disable, password reset)
 - `backend/sbv-groups-backend.c` — group LDAP operations (list, add/remove members, mail attributes with an address clash check)
 - `backend/sbv-computers-backend.c` — computer LDAP operations (list `(objectClass=computer)`, enable/disable, update description and dNSHostName)
@@ -87,6 +89,7 @@ tests/
 - `model/sbv-idmap-record.c` — parses hostadmin's ID mapping record `keywords` (format version 1), maps a RID to an ID, and reads the RID from a binary objectSid
 - `model/sbv-dns-record.c` — decodes and builds `dnsRecord` values (MS-DNSP), SOA builder, zone name normalising (a network becomes its reverse zone)
 - `model/sbv-mail.c` — email address check and `proxyAddresses` parsing
+- `model/sbv-attr-format.c` — readable forms of raw attribute values: SID and GUID decoding, notes for timestamps and intervals
 - `model/sbv-repl.c` — decodes `repsFrom`/`repsTo` blobs (MS-DRSR), error code text and partition labels
 - `model/sbv-site.c` — `SbvSite` and `SbvSubnet` plain structs, plus subnet normalising, site name checks and sorting
 

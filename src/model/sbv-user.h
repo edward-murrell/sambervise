@@ -39,6 +39,14 @@ void        sbv_user_set_description     (SbvUser *self, const char *desc);
 void        sbv_user_set_enabled         (SbvUser *self, gboolean enabled);
 void        sbv_user_set_uac             (SbvUser *self, gint64 uac);
 void        sbv_user_set_pwd_last_set    (SbvUser *self, gint64 val);
+
+/* lastLogonTimestamp and whenCreated as FILETIMEs; 0 when unknown. The
+ * timestamp replicates, so it can lag the real last logon by up to two
+ * weeks. */
+gint64      sbv_user_get_last_logon      (SbvUser *self);
+void        sbv_user_set_last_logon      (SbvUser *self, gint64 ft);
+gint64      sbv_user_get_created         (SbvUser *self);
+void        sbv_user_set_created         (SbvUser *self, gint64 ft);
 void        sbv_user_set_account_expires (SbvUser *self, gint64 val);
 void        sbv_user_set_uid_number      (SbvUser *self, gint uid);
 void        sbv_user_set_gid_number      (SbvUser *self, gint gid);

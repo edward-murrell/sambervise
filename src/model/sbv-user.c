@@ -16,6 +16,8 @@ struct _SbvUser {
   gboolean enabled;
   gint64   uac;
   gint64   pwd_last_set;
+  gint64   last_logon;       /* lastLogonTimestamp, 0 = never */
+  gint64   created;          /* whenCreated as FILETIME, 0 = unknown */
   gint64   account_expires;
   /* RFC2307 / POSIX */
   gint        uid_number;   /* -1 = not present */
@@ -111,6 +113,10 @@ void sbv_user_set_description     (SbvUser *self, const char *v) { g_free (self-
 void sbv_user_set_enabled         (SbvUser *self, gboolean    v) { self->enabled         = v; }
 void sbv_user_set_uac             (SbvUser *self, gint64      v) { self->uac             = v; }
 void sbv_user_set_pwd_last_set    (SbvUser *self, gint64      v) { self->pwd_last_set    = v; }
+gint64 sbv_user_get_last_logon (SbvUser *self)            { return self->last_logon; }
+void   sbv_user_set_last_logon (SbvUser *self, gint64 ft) { self->last_logon = ft; }
+gint64 sbv_user_get_created    (SbvUser *self)            { return self->created; }
+void   sbv_user_set_created    (SbvUser *self, gint64 ft) { self->created = ft; }
 void sbv_user_set_account_expires (SbvUser *self, gint64      v) { self->account_expires = v; }
 void sbv_user_set_uid_number      (SbvUser *self, gint        v) { self->uid_number      = v; }
 void sbv_user_set_gid_number      (SbvUser *self, gint        v) { self->gid_number      = v; }

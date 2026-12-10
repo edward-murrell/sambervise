@@ -5,6 +5,68 @@ All notable changes to Sambervise are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Change the primary group of a user or computer with the star button
+  beside a group in Member Of. Only global and universal security
+  groups qualify, as on Windows. Samba moves the old primary group into
+  the explicit memberships.
+- Primary groups outside the well-known ones now show their name. Before,
+  they showed as "RID 1128" and similar.
+- Users list filters: Inactive shows accounts with no logon in a number
+  of days, and Old password shows passwords older than it. The days
+  default to 90. Accounts that never logged on count once they are that
+  old, so new accounts don't show.
+- Computers list filters: Inactive works the same way. No DNS shows
+  computers whose DNS host name has no A or AAAA record in the DC's DNS
+  zones, or that have no DNS host name.
+- User details show the last logon and when the password was set.
+  Computer details show the last logon and whether the DNS host name has
+  an address record.
+- DNS Add Record can also add the PTR record for a new A or AAAA record.
+  The box names the reverse zone it will use, or says that no reverse
+  zone covers the address.
+- DNS: edit a zone's SOA record with the pencil on its row. The name
+  server, contact, timers and TTL can change. The serial goes up by one.
+- DNS: the Aging… button sets whether a zone scavenges stale records,
+  with its no-refresh and refresh intervals in hours.
+- DNS: dynamic records show a refresh icon. Its tooltip gives when the
+  record was last refreshed.
+- Raw LDAP saved filters: the bookmark button beside the filter box saves
+  the current filter under a name, runs a saved one, or removes it. They
+  are kept in `~/.config/sambervise/queries.ini` for every connection.
+- The KRB tag on a Kerberos connection turns orange when there is no
+  valid ticket for that domain's realm. Its tooltip names the ticket's
+  account and expiry time, or says to run kinit. It updates when the
+  window regains focus.
+- Copy User also copies the template's primary group when it isn't
+  Domain Users. The copy leaves Domain Users when the template isn't an
+  explicit member of it, so both accounts end up in the same groups.
+
+### Changed
+- The Raw LDAP browser edits each value of an attribute in its own box,
+  with + to add a value and − to remove one. Values may now contain
+  semicolons. Before, every value was typed into one box split on "; ".
+- Attributes that hold whole numbers, such as `uidNumber`, show an error
+  and block saving until the value is a number again.
+- `objectSid` and `objectGUID` show as `S-1-5-21-…` and dashed GUIDs on
+  every page's attribute list and in the Raw LDAP browser. The browser
+  shows them read-only.
+- Dates and durations get a readable note: `pwdLastSet`, `lastLogon`,
+  `lockoutTime` and other timestamps show the local date and time.
+  `maxPwdAge`, `lockoutDuration` and other intervals show "42 days" or
+  "30 minutes". `whenCreated` and `whenChanged` show local time.
+
+### Fixed
+- Removing a newly added, unsaved attribute row in the Raw LDAP browser
+  could crash the app.
+- The Users page now shows when a lockout ends using the user's
+  fine-grained password policy, when one applies. It used the domain's
+  lockout duration for everyone.
+- The app no longer logs GTK label size warnings when the DNS record
+  and zone dialogs open, or when any confirmation dialog opens.
+
 ## [0.15.0] - 2026-12-10
 
 ### Added

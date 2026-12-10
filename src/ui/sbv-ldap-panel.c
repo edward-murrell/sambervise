@@ -1,22 +1,29 @@
 #include "sbv-ldap-panel.h"
 #include "../backend/sbv-ldap-browse.h"
+#include "../backend/sbv-queries.h"
 #include "../model/sbv-ldap-node.h"
+#include "../model/sbv-attr-format.h"
 
 #include <adwaita.h>
 #include <string.h>
 
 /* Per-attribute editor row. The detail pane keeps a flat list of these so
  * Save Changes can diff them against `loaded_attrs` and emit one batched
- * LDAP modify request. */
+ * LDAP modify request. Each value has its own entry, so values may hold
+ * any text, semicolons included. */
 typedef struct {
   char      *attr;            /* attribute name; NULL for a freshly-added,
                                  not-yet-named row                          */
   GtkWidget *row;              /* outer GtkBox holding the widgets below     */
   GtkWidget *attr_label;       /* GtkLabel (existing attr) or NULL           */
   GtkWidget *attr_entry;       /* GtkEntry (newly-added attr) or NULL        */
-  GtkWidget *value_entry;      /* multi-value joined by "; "                 */
+  GtkWidget *values_box;       /* vertical GtkBox of value lines             */
+  GPtrArray *value_entries;    /* GtkEntry per value, unowned                */
+  GtkWidget *add_value_btn;
   GtkWidget *remove_btn;
   gboolean   is_new;           /* TRUE → was added via the "+" button        */
+  gboolean   read_only;        /* decoded binary values, shown but not edited */
+  gboolean   integer;          /* every loaded value was a whole number      */
   gboolean   marked_delete;    /* TRUE → row is rendered struck-through and
                                   contributes a MOD_DELETE on save           */
 } AttrRow;
@@ -34,6 +41,15 @@ struct _SbvLdapPanel {
   GtkWidget        *search_status;     /* "47 matches", "Truncated", errors */
   GtkWidget        *left_stack;        /* "tree" | "results"                */
   char             *active_filter;     /* current applied filter, or NULL   */
+
+  /* Saved filters */
+  GtkWidget        *queries_btn;       /* GtkMenuButton                      */
+  GtkWidget        *queries_box;       /* one row per saved filter           */
+  GtkWidget        *query_name;        /* name for saving the current filter */
+  GtkWidget        *query_save;
+  GtkWidget        *query_error;
+  GPtrArray        *queries;           /* SbvQuery, sorted by name           */
+  char             *queries_path;
 
   /* Tree view */
   GtkWidget        *tree_view;
@@ -85,33 +101,39 @@ attr_row_free (AttrRow *r)
 {
   if (!r) return;
   g_free (r->attr);
+  if (r->value_entries) g_ptr_array_unref (r->value_entries);
   g_free (r);
 }
 
-/* Builds the formatted "value1; value2; ..." string the editor displays for
- * a multi-value attribute. */
-static char *
-join_values (char **values)
+/* Returns TRUE when `text` is a whole decimal number, sign allowed. */
+static gboolean
+is_integer_text (const char *text)
 {
-  if (!values || !values[0]) return g_strdup ("");
-  return g_strjoinv ("; ", values);
+  if (!text || !*text) return FALSE;
+  char *end = NULL;
+  g_ascii_strtoll (text, &end, 10);
+  return end && end != text && *end == '\0';
 }
 
-/* Splits the editor's "; "-joined display string back into a NULL-terminated
- * value vector. Empty tokens are dropped so a trailing semicolon doesn't
- * round-trip into an empty value. */
-static char **
-split_values (const char *joined)
+/* The attribute name a row writes to: its fixed name, or what the user
+ * typed for a new row. */
+static const char *
+row_attr_name (AttrRow *r)
 {
-  if (!joined || !*joined) return NULL;
-  char **raw = g_strsplit (joined, ";", -1);
+  if (r->attr) return r->attr;
+  return r->attr_entry ? gtk_editable_get_text (GTK_EDITABLE (r->attr_entry)) : "";
+}
+
+/* Collects the row's non-empty values as a NULL-terminated vector, or
+ * NULL when there are none. Caller frees. */
+static char **
+row_values (AttrRow *r)
+{
   GPtrArray *out = g_ptr_array_new ();
-  for (int i = 0; raw[i]; i++) {
-    char *trimmed = g_strstrip (raw[i]);
-    if (*trimmed)
-      g_ptr_array_add (out, g_strdup (trimmed));
+  for (guint i = 0; i < r->value_entries->len; i++) {
+    const char *t = gtk_editable_get_text (g_ptr_array_index (r->value_entries, i));
+    if (t && *t) g_ptr_array_add (out, g_strdup (t));
   }
-  g_strfreev (raw);
   if (out->len == 0) {
     g_ptr_array_free (out, TRUE);
     return NULL;
@@ -120,17 +142,152 @@ split_values (const char *joined)
   return (char **) g_ptr_array_free (out, FALSE);
 }
 
+/* Returns TRUE when an integer row holds text that isn't a number. */
+static gboolean
+row_invalid (AttrRow *r)
+{
+  if (!r->integer || r->marked_delete) return FALSE;
+  for (guint i = 0; i < r->value_entries->len; i++) {
+    const char *t = gtk_editable_get_text (g_ptr_array_index (r->value_entries, i));
+    if (t && *t && !is_integer_text (t)) return TRUE;
+  }
+  return FALSE;
+}
+
+/* Refreshes one value line's note and error state from its entry. */
+static void
+refresh_value_line (AttrRow *r, GtkWidget *entry)
+{
+  GtkWidget  *note = g_object_get_data (G_OBJECT (entry), "note-label");
+  const char *text = gtk_editable_get_text (GTK_EDITABLE (entry));
+  char       *n    = sbv_attr_note (row_attr_name (r), text);
+  gtk_label_set_text (GTK_LABEL (note), n ? n : "");
+  gtk_widget_set_visible (note, n != NULL);
+  g_free (n);
+
+  if (r->integer && *text && !is_integer_text (text)) {
+    gtk_widget_add_css_class (entry, "error");
+    gtk_widget_set_tooltip_text (entry, "This attribute holds a whole number");
+  } else {
+    gtk_widget_remove_css_class (entry, "error");
+    gtk_widget_set_tooltip_text (entry, r->read_only
+      ? "Shown decoded. Sambervise can't write binary values." : NULL);
+  }
+}
+
+static void on_value_remove_clicked (GtkButton *btn, gpointer user_data);
+
+/* Any edit on a row's name or value entry might affect the dirty state. */
+static void
+on_attr_value_changed (GtkEditable *e, gpointer user_data)
+{
+  AttrRow *r = g_object_get_data (G_OBJECT (e), "attr-row");
+  if (r && g_object_get_data (G_OBJECT (e), "note-label"))
+    refresh_value_line (r, GTK_WIDGET (e));
+  update_save_sensitive (SBV_LDAP_PANEL (user_data));
+}
+
+/* Adds one value line (entry, note, remove button) to a row. */
+static GtkWidget *
+add_value_line (SbvLdapPanel *self, AttrRow *r, const char *value)
+{
+  GtkWidget *line = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+
+  /* The entry with its note underneath, so the note never narrows it. */
+  GtkWidget *column = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_set_hexpand (column, TRUE);
+  gtk_box_append (GTK_BOX (line), column);
+
+  GtkWidget *entry = gtk_entry_new ();
+  gtk_editable_set_text (GTK_EDITABLE (entry), value ? value : "");
+  gtk_entry_set_placeholder_text (GTK_ENTRY (entry), "value");
+  gtk_widget_add_css_class (entry, "monospace");
+  gtk_editable_set_editable (GTK_EDITABLE (entry), !r->read_only);
+  if (r->integer)
+    gtk_entry_set_input_purpose (GTK_ENTRY (entry), GTK_INPUT_PURPOSE_NUMBER);
+  gtk_box_append (GTK_BOX (column), entry);
+
+  GtkWidget *note = gtk_label_new (NULL);
+  gtk_label_set_xalign (GTK_LABEL (note), 0);
+  gtk_widget_set_margin_start (note, 6);
+  gtk_widget_add_css_class (note, "dim-label");
+  gtk_widget_add_css_class (note, "caption");
+  gtk_box_append (GTK_BOX (column), note);
+
+  GtkWidget *rm = gtk_button_new_from_icon_name ("list-remove-symbolic");
+  gtk_widget_add_css_class (rm, "flat");
+  gtk_widget_set_valign (rm, GTK_ALIGN_START);
+  gtk_widget_set_tooltip_text (rm, "Remove this value");
+  gtk_widget_set_visible (rm, !r->read_only);
+  g_object_set_data (G_OBJECT (rm), "attr-row", r);
+  g_object_set_data (G_OBJECT (rm), "value-entry", entry);
+  g_signal_connect (rm, "clicked", G_CALLBACK (on_value_remove_clicked), self);
+  gtk_box_append (GTK_BOX (line), rm);
+
+  g_object_set_data (G_OBJECT (entry), "attr-row", r);
+  g_object_set_data (G_OBJECT (entry), "note-label", note);
+  g_object_set_data (G_OBJECT (entry), "value-line", line);
+  g_ptr_array_add (r->value_entries, entry);
+  refresh_value_line (r, entry);
+  g_signal_connect (entry, "changed", G_CALLBACK (on_attr_value_changed), self);
+
+  gtk_box_append (GTK_BOX (r->values_box), line);
+  return entry;
+}
+
+/* A value's remove button. The last value is cleared rather than removed,
+ * so the row keeps an entry. Clearing every value deletes the attribute
+ * on save. */
+static void
+on_value_remove_clicked (GtkButton *btn, gpointer user_data)
+{
+  SbvLdapPanel *self  = SBV_LDAP_PANEL (user_data);
+  AttrRow      *r     = g_object_get_data (G_OBJECT (btn), "attr-row");
+  GtkWidget    *entry = g_object_get_data (G_OBJECT (btn), "value-entry");
+  if (!r || !entry) return;
+
+  if (r->value_entries->len <= 1) {
+    gtk_editable_set_text (GTK_EDITABLE (entry), "");
+  } else {
+    GtkWidget *line = g_object_get_data (G_OBJECT (entry), "value-line");
+    g_ptr_array_remove (r->value_entries, entry);
+    gtk_box_remove (GTK_BOX (r->values_box), line);
+  }
+  update_save_sensitive (self);
+}
+
+/* "+" beside a row's values: adds an empty value line and focuses it. */
+static void
+on_add_value_clicked (GtkButton *btn, gpointer user_data)
+{
+  SbvLdapPanel *self = SBV_LDAP_PANEL (user_data);
+  AttrRow      *r    = g_object_get_data (G_OBJECT (btn), "attr-row");
+  if (!r) return;
+  gtk_widget_grab_focus (add_value_line (self, r, NULL));
+  update_save_sensitive (self);
+}
+
 /* Build one editor row. For existing attributes the name is a label;
- * freshly-added rows show an entry instead so the user can pick a name. */
+ * freshly-added rows show an entry instead so the user can pick a name.
+ * `values` may be NULL for a new row. */
 static AttrRow *
 make_attr_row (SbvLdapPanel *self,
                 const char   *attr,
-                const char   *joined_value,
+                char        **values,
                 gboolean      is_new)
 {
   AttrRow *r = g_new0 (AttrRow, 1);
-  r->attr   = attr ? g_strdup (attr) : NULL;
-  r->is_new = is_new;
+  r->attr          = attr ? g_strdup (attr) : NULL;
+  r->is_new        = is_new;
+  r->value_entries = g_ptr_array_new ();
+
+  /* Decoded SIDs and GUIDs, and undecoded binary, can't be written back. */
+  r->read_only = !is_new && (sbv_attr_is_binary (attr) ||
+                             (values && values[0] &&
+                              g_str_has_prefix (values[0], "<binary ")));
+  r->integer = !is_new && !r->read_only && values && values[0];
+  for (guint i = 0; r->integer && values[i]; i++)
+    if (!is_integer_text (values[i])) r->integer = FALSE;
 
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_margin_top    (box, 2);
@@ -141,6 +298,7 @@ make_attr_row (SbvLdapPanel *self,
     r->attr_entry = gtk_entry_new ();
     gtk_entry_set_placeholder_text (GTK_ENTRY (r->attr_entry), "attribute");
     gtk_widget_set_size_request (r->attr_entry, 200, -1);
+    gtk_widget_set_valign (r->attr_entry, GTK_ALIGN_START);
     gtk_widget_add_css_class (r->attr_entry, "monospace");
     g_signal_connect (r->attr_entry, "changed",
                       G_CALLBACK (on_attr_value_changed), self);
@@ -149,22 +307,33 @@ make_attr_row (SbvLdapPanel *self,
     r->attr_label = gtk_label_new (attr ?: "");
     gtk_label_set_xalign (GTK_LABEL (r->attr_label), 1.0);
     gtk_widget_set_size_request (r->attr_label, 200, -1);
+    gtk_widget_set_valign (r->attr_label, GTK_ALIGN_START);
+    gtk_widget_set_margin_top (r->attr_label, 8);
     gtk_widget_add_css_class (r->attr_label, "dim-label");
     gtk_box_append (GTK_BOX (box), r->attr_label);
   }
 
-  r->value_entry = gtk_entry_new ();
-  gtk_editable_set_text (GTK_EDITABLE (r->value_entry), joined_value ?: "");
-  gtk_entry_set_placeholder_text (GTK_ENTRY (r->value_entry),
-                                   "value (multi-values: \"a; b\")");
-  gtk_widget_set_hexpand (r->value_entry, TRUE);
-  gtk_widget_add_css_class (r->value_entry, "monospace");
-  g_signal_connect (r->value_entry, "changed",
-                    G_CALLBACK (on_attr_value_changed), self);
-  gtk_box_append (GTK_BOX (box), r->value_entry);
+  r->values_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+  gtk_widget_set_hexpand (r->values_box, TRUE);
+  gtk_box_append (GTK_BOX (box), r->values_box);
+  if (values && values[0])
+    for (guint i = 0; values[i]; i++) add_value_line (self, r, values[i]);
+  else
+    add_value_line (self, r, NULL);
+
+  r->add_value_btn = gtk_button_new_from_icon_name ("list-add-symbolic");
+  gtk_widget_add_css_class (r->add_value_btn, "flat");
+  gtk_widget_set_valign (r->add_value_btn, GTK_ALIGN_START);
+  gtk_widget_set_tooltip_text (r->add_value_btn, "Add another value");
+  gtk_widget_set_sensitive (r->add_value_btn, !r->read_only);
+  g_object_set_data (G_OBJECT (r->add_value_btn), "attr-row", r);
+  g_signal_connect (r->add_value_btn, "clicked",
+                    G_CALLBACK (on_add_value_clicked), self);
+  gtk_box_append (GTK_BOX (box), r->add_value_btn);
 
   r->remove_btn = gtk_button_new_from_icon_name ("user-trash-symbolic");
   gtk_widget_add_css_class (r->remove_btn, "flat");
+  gtk_widget_set_valign (r->remove_btn, GTK_ALIGN_START);
   gtk_widget_set_tooltip_text (r->remove_btn, "Mark attribute for deletion");
   g_object_set_data (G_OBJECT (r->remove_btn), "attr-row", r);
   g_signal_connect (r->remove_btn, "clicked",
@@ -175,7 +344,7 @@ make_attr_row (SbvLdapPanel *self,
 }
 
 /* "Trash" button on a row: existing rows are marked-for-delete (struck
- * through, value disabled, save will issue a MOD_DELETE); new rows are
+ * through, values disabled, save will issue a MOD_DELETE); new rows are
  * removed outright since they never existed on the directory. */
 static void
 on_attr_remove_clicked (GtkButton *btn, gpointer user_data)
@@ -189,31 +358,22 @@ on_attr_remove_clicked (GtkButton *btn, gpointer user_data)
       if (g_ptr_array_index (self->attr_rows, i) == r) {
         gtk_box_remove (GTK_BOX (self->attrs_box), r->row);
         g_ptr_array_remove_index (self->attr_rows, i);
-        attr_row_free (r);
         break;
       }
     }
   } else {
     r->marked_delete = !r->marked_delete;
+    gtk_widget_set_sensitive (r->values_box, !r->marked_delete);
+    gtk_widget_set_sensitive (r->add_value_btn, !r->marked_delete && !r->read_only);
     if (r->marked_delete) {
       gtk_widget_add_css_class    (r->row, "dim-label");
-      gtk_widget_set_sensitive    (r->value_entry, FALSE);
       gtk_widget_set_tooltip_text (r->remove_btn, "Undo deletion");
     } else {
       gtk_widget_remove_css_class (r->row, "dim-label");
-      gtk_widget_set_sensitive    (r->value_entry, TRUE);
       gtk_widget_set_tooltip_text (r->remove_btn, "Mark attribute for deletion");
     }
   }
   update_save_sensitive (self);
-}
-
-/* Any edit on a row's name or value entry might affect the dirty state. */
-static void
-on_attr_value_changed (GtkEditable *e, gpointer user_data)
-{
-  (void) e;
-  update_save_sensitive (SBV_LDAP_PANEL (user_data));
 }
 
 /* "+ Add attribute" button — append a fresh editor row in is_new state. */
@@ -232,7 +392,7 @@ on_new_attr_clicked (GtkButton *btn, gpointer user_data)
 
 /* Returns TRUE if the value vectors `a` and `b` contain the same set of
  * strings (order- and duplicate-insensitive — AD treats most attrs as
- * sets, and the editor's "; " join order isn't meaningful). */
+ * sets, and the order values are listed in isn't meaningful). */
 static gboolean
 values_equal_set (char **a, char **b)
 {
@@ -260,31 +420,43 @@ editor_is_dirty (SbvLdapPanel *self)
     AttrRow *r = g_ptr_array_index (self->attr_rows, i);
 
     if (r->is_new) {
-      const char *name = r->attr_entry
-        ? gtk_editable_get_text (GTK_EDITABLE (r->attr_entry)) : "";
-      const char *val  = gtk_editable_get_text (GTK_EDITABLE (r->value_entry));
-      if (name && *name && val && *val) return TRUE;
+      const char *name = row_attr_name (r);
+      char      **vals = row_values (r);
+      gboolean    some = name && *name && vals;
+      g_strfreev (vals);
+      if (some) return TRUE;
       continue;
     }
 
     if (r->marked_delete) return TRUE;
 
-    char       **orig = self->loaded_attrs && r->attr
+    char   **orig = self->loaded_attrs && r->attr
       ? g_hash_table_lookup (self->loaded_attrs, r->attr) : NULL;
-    const char  *cur_text = gtk_editable_get_text (GTK_EDITABLE (r->value_entry));
-    char       **cur      = split_values (cur_text);
-    gboolean     same     = values_equal_set (orig, cur);
+    char   **cur  = row_values (r);
+    gboolean same = values_equal_set (orig, cur);
     g_strfreev (cur);
     if (!same) return TRUE;
   }
   return FALSE;
 }
 
-/* Toggle the Save button based on whether the editor has unsaved changes. */
+/* Returns TRUE when any row holds a value that can't be saved. */
+static gboolean
+editor_is_invalid (SbvLdapPanel *self)
+{
+  if (!self->attr_rows) return FALSE;
+  for (guint i = 0; i < self->attr_rows->len; i++)
+    if (row_invalid (g_ptr_array_index (self->attr_rows, i))) return TRUE;
+  return FALSE;
+}
+
+/* Toggle the Save button based on whether the editor has unsaved changes
+ * that are all valid. */
 static void
 update_save_sensitive (SbvLdapPanel *self)
 {
-  gtk_widget_set_sensitive (self->save_btn, editor_is_dirty (self));
+  gtk_widget_set_sensitive (self->save_btn,
+                            editor_is_dirty (self) && !editor_is_invalid (self));
 }
 
 /* ── Save ──────────────────────────────────────────────────────────────── */
@@ -346,7 +518,7 @@ on_save_clicked (GtkButton *btn, gpointer user_data)
 {
   (void) btn;
   SbvLdapPanel *self = SBV_LDAP_PANEL (user_data);
-  if (!self->conn || !self->loaded_dn) return;
+  if (!self->conn || !self->loaded_dn || editor_is_invalid (self)) return;
 
   gtk_widget_set_visible (self->save_error, FALSE);
 
@@ -357,17 +529,13 @@ on_save_clicked (GtkButton *btn, gpointer user_data)
     AttrRow *r = g_ptr_array_index (self->attr_rows, i);
 
     if (r->is_new) {
-      const char *name = r->attr_entry
-        ? gtk_editable_get_text (GTK_EDITABLE (r->attr_entry)) : "";
-      const char *val  = gtk_editable_get_text (GTK_EDITABLE (r->value_entry));
-      if (!name || !*name || !val || !*val) continue;
-      char **vv = split_values (val);
-      if (vv) {
+      const char *name = row_attr_name (r);
+      char      **vv   = row_values (r);
+      if (name && *name && vv)
         g_ptr_array_add (mods,
           sbv_ldap_mod_new (SBV_LDAP_MOD_ADD, name,
                              (const char * const *) vv));
-        g_strfreev (vv);
-      }
+      g_strfreev (vv);
       continue;
     }
 
@@ -377,10 +545,9 @@ on_save_clicked (GtkButton *btn, gpointer user_data)
       continue;
     }
 
-    char       **orig = self->loaded_attrs && r->attr
+    char **orig = self->loaded_attrs && r->attr
       ? g_hash_table_lookup (self->loaded_attrs, r->attr) : NULL;
-    const char  *cur_text = gtk_editable_get_text (GTK_EDITABLE (r->value_entry));
-    char       **cur      = split_values (cur_text);
+    char **cur  = row_values (r);
     if (!values_equal_set (orig, cur)) {
       if (cur)
         g_ptr_array_add (mods,
@@ -569,9 +736,7 @@ rebuild_attr_rows (SbvLdapPanel *self)
   for (GList *l = keys; l; l = l->next) {
     const char  *attr   = l->data;
     char       **vals   = g_hash_table_lookup (self->loaded_attrs, attr);
-    char        *joined = join_values (vals);
-    AttrRow *r = make_attr_row (self, attr, joined, FALSE);
-    g_free (joined);
+    AttrRow *r = make_attr_row (self, attr, vals, FALSE);
     g_ptr_array_add (self->attr_rows, r);
     gtk_box_append (GTK_BOX (self->attrs_box), r->row);
   }
@@ -718,6 +883,201 @@ on_search_stopped (GtkSearchEntry *e, gpointer user_data)
   gtk_stack_set_visible_child_name (GTK_STACK (self->left_stack), "tree");
 }
 
+/* ── Saved filters ─────────────────────────────────────────────────────── */
+
+static void rebuild_queries (SbvLdapPanel *self);
+
+/* Writes the saved filters to disk. Shows the error in the menu. */
+static void
+store_queries (SbvLdapPanel *self)
+{
+  GError *err = NULL;
+  if (sbv_queries_save (self->queries_path, self->queries, &err)) {
+    gtk_widget_set_visible (self->query_error, FALSE);
+    return;
+  }
+  char *msg = g_strdup_printf ("Couldn't save: %s", err->message);
+  gtk_label_set_text (GTK_LABEL (self->query_error), msg);
+  gtk_widget_set_visible (self->query_error, TRUE);
+  g_free (msg);
+  g_error_free (err);
+}
+
+/* A saved filter was picked: put it in the box and search. */
+static void
+on_query_run (GtkButton *btn, gpointer user_data)
+{
+  SbvLdapPanel *self   = SBV_LDAP_PANEL (user_data);
+  const char   *filter = g_object_get_data (G_OBJECT (btn), "sbv-filter");
+  gtk_menu_button_popdown (GTK_MENU_BUTTON (self->queries_btn));
+  gtk_editable_set_text (GTK_EDITABLE (self->search_entry), filter);
+  on_search_activated (GTK_SEARCH_ENTRY (self->search_entry), self);
+}
+
+/* A saved filter's bin button: forget it. */
+static void
+on_query_remove (GtkButton *btn, gpointer user_data)
+{
+  SbvLdapPanel *self = SBV_LDAP_PANEL (user_data);
+  const char   *name = g_object_get_data (G_OBJECT (btn), "sbv-name");
+  if (sbv_queries_remove (self->queries, name)) {
+    store_queries (self);
+    rebuild_queries (self);
+  }
+}
+
+/* Save is only possible with a name and a filter. */
+static void
+update_query_save (SbvLdapPanel *self)
+{
+  const char *name   = gtk_editable_get_text (GTK_EDITABLE (self->query_name));
+  const char *filter = gtk_editable_get_text (GTK_EDITABLE (self->search_entry));
+  char *n = g_strstrip (g_strdup (name));
+  char *f = g_strstrip (g_strdup (filter));
+  gtk_widget_set_sensitive (self->query_save, *n && *f);
+  gtk_widget_set_tooltip_text (self->query_save,
+                               *f ? NULL : "Type a filter in the search box first");
+  g_free (n);
+  g_free (f);
+}
+
+/* Name box changed. */
+static void
+on_query_name_changed (GtkEditable *e, gpointer user_data)
+{
+  (void) e;
+  update_query_save (SBV_LDAP_PANEL (user_data));
+}
+
+/* Save button: store the search box's filter under the typed name. A
+ * name already in use gets the new filter. */
+static void
+on_query_save (GtkWidget *w, gpointer user_data)
+{
+  (void) w;
+  SbvLdapPanel *self = SBV_LDAP_PANEL (user_data);
+  if (!gtk_widget_get_sensitive (self->query_save)) return;
+  char *name   = g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (self->query_name))));
+  char *filter = g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (self->search_entry))));
+  sbv_queries_upsert (self->queries, name, filter);
+  store_queries (self);
+  gtk_editable_set_text (GTK_EDITABLE (self->query_name), "");
+  rebuild_queries (self);
+  g_free (name);
+  g_free (filter);
+}
+
+/* Refills the menu's list of saved filters. */
+static void
+rebuild_queries (SbvLdapPanel *self)
+{
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child (self->queries_box)))
+    gtk_box_remove (GTK_BOX (self->queries_box), child);
+
+  if (self->queries->len == 0) {
+    GtkWidget *none = gtk_label_new ("No saved filters");
+    gtk_widget_add_css_class (none, "dim-label");
+    gtk_widget_set_margin_top (none, 6);
+    gtk_widget_set_margin_bottom (none, 6);
+    gtk_box_append (GTK_BOX (self->queries_box), none);
+  }
+  for (guint i = 0; i < self->queries->len; i++) {
+    SbvQuery  *q   = g_ptr_array_index (self->queries, i);
+    GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
+
+    GtkWidget *run = gtk_button_new ();
+    GtkWidget *lbl = gtk_label_new (q->name);
+    gtk_label_set_xalign (GTK_LABEL (lbl), 0);
+    gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
+    gtk_button_set_child (GTK_BUTTON (run), lbl);
+    gtk_widget_add_css_class (run, "flat");
+    gtk_widget_set_hexpand (run, TRUE);
+    gtk_widget_set_tooltip_text (run, q->filter);
+    g_object_set_data_full (G_OBJECT (run), "sbv-filter", g_strdup (q->filter), g_free);
+    g_signal_connect (run, "clicked", G_CALLBACK (on_query_run), self);
+    gtk_box_append (GTK_BOX (row), run);
+
+    GtkWidget *del = gtk_button_new_from_icon_name ("user-trash-symbolic");
+    gtk_widget_add_css_class (del, "flat");
+    gtk_widget_set_tooltip_text (del, "Remove this saved filter");
+    g_object_set_data_full (G_OBJECT (del), "sbv-name", g_strdup (q->name), g_free);
+    g_signal_connect (del, "clicked", G_CALLBACK (on_query_remove), self);
+    gtk_box_append (GTK_BOX (row), del);
+
+    gtk_box_append (GTK_BOX (self->queries_box), row);
+  }
+  update_query_save (self);
+}
+
+/* Menu opened: pick up the current filter and any edits made elsewhere. */
+static void
+on_queries_shown (GtkPopover *popover, gpointer user_data)
+{
+  (void) popover;
+  SbvLdapPanel *self = SBV_LDAP_PANEL (user_data);
+  g_ptr_array_unref (self->queries);
+  self->queries = sbv_queries_load (self->queries_path);
+  gtk_widget_set_visible (self->query_error, FALSE);
+  rebuild_queries (self);
+}
+
+/* Builds the saved filters menu button and its popover. */
+static GtkWidget *
+build_queries_button (SbvLdapPanel *self)
+{
+  self->queries_path = sbv_queries_path ();
+  self->queries      = sbv_queries_load (self->queries_path);
+
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_size_request (box, 280, -1);
+
+  GtkWidget *title = gtk_label_new ("Saved Filters");
+  gtk_label_set_xalign (GTK_LABEL (title), 0);
+  gtk_widget_add_css_class (title, "heading");
+  gtk_box_append (GTK_BOX (box), title);
+
+  self->queries_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  GtkWidget *scroll = gtk_scrolled_window_new ();
+  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
+                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (scroll), TRUE);
+  gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (scroll), 300);
+  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), self->queries_box);
+  gtk_box_append (GTK_BOX (box), scroll);
+
+  gtk_box_append (GTK_BOX (box), gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
+
+  GtkWidget *save_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  self->query_name = gtk_entry_new ();
+  gtk_entry_set_placeholder_text (GTK_ENTRY (self->query_name), "Name for the current filter");
+  gtk_widget_set_hexpand (self->query_name, TRUE);
+  g_signal_connect (self->query_name, "changed", G_CALLBACK (on_query_name_changed), self);
+  g_signal_connect (self->query_name, "activate", G_CALLBACK (on_query_save), self);
+  gtk_box_append (GTK_BOX (save_row), self->query_name);
+  self->query_save = gtk_button_new_with_label ("Save");
+  g_signal_connect (self->query_save, "clicked", G_CALLBACK (on_query_save), self);
+  gtk_box_append (GTK_BOX (save_row), self->query_save);
+  gtk_box_append (GTK_BOX (box), save_row);
+
+  self->query_error = gtk_label_new (NULL);
+  gtk_label_set_wrap (GTK_LABEL (self->query_error), TRUE);
+  gtk_label_set_xalign (GTK_LABEL (self->query_error), 0);
+  gtk_widget_add_css_class (self->query_error, "error");
+  gtk_widget_set_visible (self->query_error, FALSE);
+  gtk_box_append (GTK_BOX (box), self->query_error);
+
+  GtkWidget *popover = gtk_popover_new ();
+  gtk_popover_set_child (GTK_POPOVER (popover), box);
+  g_signal_connect (popover, "show", G_CALLBACK (on_queries_shown), self);
+
+  self->queries_btn = gtk_menu_button_new ();
+  gtk_menu_button_set_icon_name (GTK_MENU_BUTTON (self->queries_btn), "user-bookmarks-symbolic");
+  gtk_menu_button_set_popover (GTK_MENU_BUTTON (self->queries_btn), popover);
+  gtk_widget_set_tooltip_text (self->queries_btn, "Saved filters");
+  return self->queries_btn;
+}
+
 /* ── Async: root attrs ─────────────────────────────────────────────────── */
 
 typedef struct {
@@ -824,6 +1184,8 @@ sbv_ldap_panel_finalize (GObject *object)
   g_clear_pointer (&self->loaded_dn, g_free);
   g_clear_pointer (&self->active_filter, g_free);
   g_clear_pointer (&self->loaded_attrs, g_hash_table_unref);
+  g_clear_pointer (&self->queries, g_ptr_array_unref);
+  g_clear_pointer (&self->queries_path, g_free);
   if (self->attr_rows) g_ptr_array_unref (self->attr_rows);
   G_OBJECT_CLASS (sbv_ldap_panel_parent_class)->finalize (object);
 }
@@ -888,7 +1250,13 @@ sbv_ldap_panel_init (SbvLdapPanel *self)
                       G_CALLBACK (on_search_activated), self);
     g_signal_connect (self->search_entry, "stop-search",
                       G_CALLBACK (on_search_stopped), self);
-    gtk_box_append (GTK_BOX (search_bar), self->search_entry);
+    {
+      GtkWidget *entry_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+      gtk_widget_set_hexpand (self->search_entry, TRUE);
+      gtk_box_append (GTK_BOX (entry_row), self->search_entry);
+      gtk_box_append (GTK_BOX (entry_row), build_queries_button (self));
+      gtk_box_append (GTK_BOX (search_bar), entry_row);
+    }
 
     self->search_status = gtk_label_new ("");
     gtk_label_set_xalign (GTK_LABEL (self->search_status), 0);

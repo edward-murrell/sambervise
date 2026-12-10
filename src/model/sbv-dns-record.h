@@ -84,6 +84,46 @@ gboolean      sbv_dns_soa_serial   (GBytes *raw, guint32 *serial);
  * header and the SOA data, set to `serial`. NULL when `raw` isn't SOA. */
 GBytes       *sbv_dns_soa_with_serial (GBytes *raw, guint32 serial);
 
+/* The editable parts of a zone's SOA record. */
+typedef struct {
+  char    *mname;     /* primary name server */
+  char    *rname;     /* contact mailbox in DNS form */
+  guint32  serial;
+  guint32  refresh;
+  guint32  retry;
+  guint32  expire;
+  guint32  minimum;   /* negative caching TTL */
+  guint32  ttl;       /* the SOA record's own TTL */
+} SbvDnsSoa;
+
+/* Decodes an SOA dnsRecord value into `out`. Returns FALSE when it isn't
+ * a well-formed SOA. Free the strings with sbv_dns_soa_clear. */
+gboolean      sbv_dns_soa_parse    (GBytes *raw, SbvDnsSoa *out);
+
+/* Frees the strings in `soa` and zeroes it. */
+void          sbv_dns_soa_clear    (SbvDnsSoa *soa);
+
+/* Returns `old` with its SOA data and TTL replaced from `soa`. Keeps the
+ * header's rank, flags and timestamp. NULL when `old` isn't SOA or a
+ * name in `soa` isn't valid. */
+GBytes       *sbv_dns_soa_replace  (GBytes *old, const SbvDnsSoa *soa);
+
+/* dNSProperty ids for zone aging (MS-DNSP 2.3.2.1.1). */
+enum {
+  SBV_DNS_PROP_NOREFRESH = 0x10,   /* hours */
+  SBV_DNS_PROP_REFRESH   = 0x20,   /* hours */
+  SBV_DNS_PROP_AGING     = 0x40,   /* 0 or 1 */
+};
+
+/* Reads the id of a dNSProperty value, and its data as a 32-bit number
+ * when it holds at least four bytes (otherwise `*value` is 0). Returns
+ * FALSE when the value is too short to be a property. */
+gboolean      sbv_dns_prop_dword   (const guint8 *data, gsize len,
+                                    guint32 *id, guint32 *value);
+
+/* Builds a dNSProperty value holding one 32-bit number. */
+GBytes       *sbv_dns_prop_build_dword (guint32 id, guint32 value);
+
 /* Checks a host name for a CNAME or PTR target or a record name: dot
  * separated labels of 1 to 63 bytes, 255 bytes in all. A trailing dot is
  * allowed. "@" is allowed only when `allow_at` is TRUE. */
@@ -108,5 +148,15 @@ GBytes       *sbv_dns_soa_build    (const char *mname,
  * for the user when it isn't valid. Caller frees. */
 char         *sbv_dns_zone_name_normalise (const char  *text,
                                            char       **error);
+
+/* Finds where the PTR record for `address` (IPv4 or IPv6) goes: the
+ * longest of `zones` that its reverse name ends in, and the name relative
+ * to that zone. For 192.168.9.10 and the zone 9.168.192.in-addr.arpa the
+ * name is "10". Returns FALSE when `address` isn't an address or no zone
+ * covers it. Caller frees both outputs. */
+gboolean      sbv_dns_reverse_target (const char          *address,
+                                      const char * const  *zones,
+                                      char               **zone_out,
+                                      char               **name_out);
 
 G_END_DECLS
