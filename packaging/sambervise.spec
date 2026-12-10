@@ -55,6 +55,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/au.com.codefoundation
 %{_docdir}/%{name}/CHANGELOG.md
 
 %changelog
+* Thu Dec 10 2026 Edward Murrell <edward@murrell.co.nz> - 0.15.0-1
+- Edit MX, SRV, TXT and NS records, and create and delete DNS zones.
+- Add a Mail section to groups for distribution lists.
+- Let groups take contacts and other groups as members.
+- Add a Replication page showing each partner link's status.
+
 * Fri Nov 27 2026 Edward Murrell <edward@murrell.co.nz> - 0.14.0-1
 - Read hostadmin's ID mapping record for UID and GID ranges.
 - Warn on rid domains that hosts ignore uidNumber and gidNumber.

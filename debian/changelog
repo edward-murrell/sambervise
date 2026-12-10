@@ -1,3 +1,12 @@
+sambervise (0.15.0) unstable; urgency=medium
+
+  * Edit MX, SRV, TXT and NS records, and create and delete DNS zones.
+  * Add a Mail section to groups for distribution lists.
+  * Let groups take contacts and other groups as members.
+  * Add a Replication page showing each partner link's status.
+
+ -- Edward Murrell <edward@murrell.co.nz>  Thu, 10 Dec 2026 14:46:01 +1100
+
 sambervise (0.14.0) unstable; urgency=medium
 
   * Read hostadmin's ID mapping record for UID and GID ranges.
