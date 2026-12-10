@@ -1,3 +1,13 @@
+sambervise (0.16.0) unstable; urgency=medium
+
+  * Change the primary group, and copy it with Copy User.
+  * Add Inactive, Old password and No DNS filters to Users and Computers.
+  * DNS: add the PTR with a new record, edit the SOA and set zone aging.
+  * Raw LDAP: edit values one by one, read SIDs and GUIDs, save filters.
+  * Use the user's PSO for lockout end times. Warn when there's no ticket.
+
+ -- Edward Murrell <edward@murrell.co.nz>  Fri, 11 Dec 2026 10:23:43 +1100
+
 sambervise (0.15.0) unstable; urgency=medium
 
   * Edit MX, SRV, TXT and NS records, and create and delete DNS zones.

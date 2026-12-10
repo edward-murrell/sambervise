@@ -55,6 +55,13 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/au.com.codefoundation
 %{_docdir}/%{name}/CHANGELOG.md
 
 %changelog
+* Fri Dec 11 2026 Edward Murrell <edward@murrell.co.nz> - 0.16.0-1
+- Change the primary group, and copy it with Copy User.
+- Add Inactive, Old password and No DNS filters to Users and Computers.
+- DNS: add the PTR with a new record, edit the SOA and set zone aging.
+- Raw LDAP: edit values one by one, read SIDs and GUIDs, save filters.
+- Use the user's PSO for lockout end times. Warn when there's no ticket.
+
 * Thu Dec 10 2026 Edward Murrell <edward@murrell.co.nz> - 0.15.0-1
 - Edit MX, SRV, TXT and NS records, and create and delete DNS zones.
 - Add a Mail section to groups for distribution lists.
