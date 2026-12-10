@@ -215,6 +215,77 @@ zone_cmp (gconstpointer a, gconstpointer b)
   return g_ascii_strcasecmp (za->name, zb->name);
 }
 
+/* Reads the forest root DN and the DC's own host name from the root
+ * DSE. Either falls back: the forest to `base`, the host to NULL. */
+static void
+read_root_dse (LDAP *ld, const char *base, char **forest, char **host)
+{
+  char          *attrs[] = { (char *) "rootDomainNamingContext",
+                             (char *) "dnsHostName", NULL };
+  struct timeval tv      = { 30, 0 };
+  LDAPMessage   *res     = NULL;
+
+  *forest = NULL;
+  *host   = NULL;
+  if (ldap_search_ext_s (ld, "", LDAP_SCOPE_BASE, "(objectClass=*)", attrs, 0,
+                         NULL, NULL, &tv, 1, &res) == LDAP_SUCCESS) {
+    LDAPMessage *e = ldap_first_entry (ld, res);
+    if (e) {
+      *forest = first_value (ld, e, "rootDomainNamingContext");
+      *host   = first_value (ld, e, "dnsHostName");
+    }
+  }
+  if (res) ldap_msgfree (res);
+  if (!*forest) *forest = g_strdup (base);
+}
+
+/* Returns the MicrosoftDNS container DN for a partition name. Caller
+ * frees. */
+static char *
+zone_container (const char *partition, const char *base, const char *forest)
+{
+  if (g_strcmp0 (partition, "Forest") == 0)
+    return g_strdup_printf ("CN=MicrosoftDNS,DC=ForestDnsZones,%s", forest);
+  if (g_strcmp0 (partition, "Legacy") == 0)
+    return g_strdup_printf ("CN=MicrosoftDNS,CN=System,%s", base);
+  return g_strdup_printf ("CN=MicrosoftDNS,DC=DomainDnsZones,%s", base);
+}
+
+/* TRUE for the zones AD itself needs: the domain's own zone and
+ * _msdcs.<forest>. */
+static gboolean
+is_ad_zone (const char *name, const char *base, const char *forest)
+{
+  char    *domain = sbv_dn_domain_name (base);
+  char    *fdns   = sbv_dn_domain_name (forest);
+  char    *msdcs  = g_strconcat ("_msdcs.", fdns, NULL);
+  gboolean ad     = g_ascii_strcasecmp (name, domain) == 0
+                 || g_ascii_strcasecmp (name, msdcs) == 0;
+  g_free (domain);
+  g_free (fdns);
+  g_free (msdcs);
+  return ad;
+}
+
+/* Lists the zones in all three places, sorted. */
+static GPtrArray *
+list_all_zones (LDAP *ld, const char *base, const char *forest)
+{
+  static const char *parts[] = { "Domain", "Forest", "Legacy" };
+  GPtrArray *zones = g_ptr_array_new_with_free_func ((GDestroyNotify) sbv_dns_zone_free);
+  for (guint i = 0; i < G_N_ELEMENTS (parts); i++) {
+    char *c = zone_container (parts[i], base, forest);
+    collect_zones (ld, c, parts[i], zones);
+    g_free (c);
+  }
+  for (guint i = 0; i < zones->len; i++) {
+    SbvDnsZone *z = g_ptr_array_index (zones, i);
+    z->ad_zone = is_ad_zone (z->name, base, forest);
+  }
+  g_ptr_array_sort (zones, zone_cmp);
+  return zones;
+}
+
 /* Worker: reads the forest root from the root DSE, then lists zones in
  * all three places. Runs on a GTask thread. */
 static void
@@ -232,34 +303,15 @@ zones_thread (GTask *task, gpointer source, gpointer task_data,
     return;
   }
 
-  const char    *base    = sbv_connection_get_base_dn (conn);
-  char          *forest  = NULL;
-  char          *attrs[] = { (char *) "rootDomainNamingContext", NULL };
-  struct timeval tv      = { 30, 0 };
-  LDAPMessage   *res     = NULL;
-  if (ldap_search_ext_s (ld, "", LDAP_SCOPE_BASE, "(objectClass=*)", attrs, 0,
-                         NULL, NULL, &tv, 1, &res) == LDAP_SUCCESS) {
-    LDAPMessage *e = ldap_first_entry (ld, res);
-    if (e) forest = first_value (ld, e, "rootDomainNamingContext");
-  }
-  if (res) ldap_msgfree (res);
-  if (!forest) forest = g_strdup (base);
-
-  char *domain_c = g_strdup_printf ("CN=MicrosoftDNS,DC=DomainDnsZones,%s", base);
-  char *forest_c = g_strdup_printf ("CN=MicrosoftDNS,DC=ForestDnsZones,%s", forest);
-  char *legacy_c = g_strdup_printf ("CN=MicrosoftDNS,CN=System,%s", base);
-
-  GPtrArray *zones = g_ptr_array_new_with_free_func ((GDestroyNotify) sbv_dns_zone_free);
-  collect_zones (ld, domain_c, "Domain", zones);
-  collect_zones (ld, forest_c, "Forest", zones);
-  collect_zones (ld, legacy_c, "Legacy", zones);
+  const char *base   = sbv_connection_get_base_dn (conn);
+  char       *forest = NULL;
+  char       *host   = NULL;
+  read_root_dse (ld, base, &forest, &host);
+  GPtrArray  *zones  = list_all_zones (ld, base, forest);
   sbv_connection_release_ldap (conn);
 
-  g_ptr_array_sort (zones, zone_cmp);
-  g_free (domain_c);
-  g_free (forest_c);
-  g_free (legacy_c);
   g_free (forest);
+  g_free (host);
   g_task_return_pointer (task, zones, (GDestroyNotify) g_ptr_array_unref);
 }
 
@@ -277,6 +329,241 @@ sbv_dns_zones_list_finish (SbvConnection *conn, GAsyncResult *result, GError **e
 {
   (void) conn;
   return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+/* ── Zone create and delete ─────────────────────────────────────────────── */
+
+#define TREE_DELETE_OID "1.2.840.113556.1.4.805"
+
+/* The dNSProperty values samba-tool's zonecreate writes (MS-DNSP 2.3.2.1):
+ * a primary zone, secure updates only, aging off with 168-hour refresh
+ * and no-refresh intervals. Each is a 20-byte header, then the data. */
+static const guint8 PROP_TYPE[]      = { 4,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 0x01,0,0,0, 1,0,0,0, 0,0,0,0 };
+static const guint8 PROP_UPDATE[]    = { 1,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 0x02,0,0,0, 2, 0,0,0,0 };
+static const guint8 PROP_SECURE[]    = { 8,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 0x08,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0 };
+static const guint8 PROP_NOREFRESH[] = { 4,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 0x10,0,0,0, 168,0,0,0, 0,0,0,0 };
+static const guint8 PROP_REFRESH[]   = { 4,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 0x20,0,0,0, 168,0,0,0, 0,0,0,0 };
+static const guint8 PROP_AGING[]     = { 4,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 0x40,0,0,0, 0,0,0,0, 0,0,0,0 };
+static const guint8 PROP_0x12[]      = { 4,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 0x12,0,0,0, 0,0,0,0, 0,0,0,0 };
+
+typedef struct {
+  char *name;        /* create */
+  char *partition;   /* create */
+  char *zone_dn;     /* delete */
+} ZoneOp;
+
+/* Frees a zone operation payload. */
+static void
+zone_op_free (ZoneOp *op)
+{
+  g_free (op->name);
+  g_free (op->partition);
+  g_free (op->zone_dn);
+  g_free (op);
+}
+
+/* Deletes `dn` and everything under it. Returns an LDAP result code. */
+static int
+tree_delete (LDAP *ld, const char *dn)
+{
+  LDAPControl  ctrl    = { (char *) TREE_DELETE_OID, { 0, NULL }, 1 };
+  LDAPControl *ctrls[] = { &ctrl, NULL };
+  return ldap_delete_ext_s (ld, dn, ctrls, NULL);
+}
+
+/* Adds the dnsZone object at `zone_dn`. */
+static int
+add_zone_object (LDAP *ld, const char *zone_dn)
+{
+  static const struct { const guint8 *d; gsize n; } props[] = {
+    { PROP_TYPE,      sizeof PROP_TYPE },
+    { PROP_UPDATE,    sizeof PROP_UPDATE },
+    { PROP_SECURE,    sizeof PROP_SECURE },
+    { PROP_NOREFRESH, sizeof PROP_NOREFRESH },
+    { PROP_REFRESH,   sizeof PROP_REFRESH },
+    { PROP_AGING,     sizeof PROP_AGING },
+    { PROP_0x12,      sizeof PROP_0x12 },
+  };
+  struct berval  bv[G_N_ELEMENTS (props)];
+  struct berval *bvp[G_N_ELEMENTS (props) + 1];
+  for (guint i = 0; i < G_N_ELEMENTS (props); i++) {
+    bv[i].bv_len = props[i].n;
+    bv[i].bv_val = (char *) props[i].d;
+    bvp[i]       = &bv[i];
+  }
+  bvp[G_N_ELEMENTS (props)] = NULL;
+
+  char    *oc[]   = { (char *) "top", (char *) "dnsZone", NULL };
+  LDAPMod  oc_mod = { LDAP_MOD_ADD, (char *) "objectClass", { .modv_strvals = oc } };
+  LDAPMod  pr_mod = { LDAP_MOD_ADD | LDAP_MOD_BVALUES, (char *) "dNSProperty",
+                      { .modv_bvals = bvp } };
+  LDAPMod *mods[] = { &oc_mod, &pr_mod, NULL };
+  return ldap_add_ext_s (ld, zone_dn, mods, NULL, NULL);
+}
+
+/* Adds the zone's "@" node holding its SOA and NS records. The DC's
+ * host name is the primary server and the NS, and hostmaster at the
+ * DC's domain is the contact, as samba-tool does. */
+static int
+add_apex (LDAP *ld, const char *zone_dn, const char *host)
+{
+  const char *dot    = strchr (host, '.');
+  char       *rname  = g_strconcat ("hostmaster.", dot ? dot + 1 : host, NULL);
+  GBytes     *soa    = sbv_dns_soa_build (host, rname, 1, 900, 600, 86400, 3600, 3600);
+  GBytes     *ns     = sbv_dns_record_build (SBV_DNS_TYPE_NS, host, 3600, 1, NULL);
+  g_free (rname);
+  if (!ns) {
+    g_bytes_unref (soa);
+    return LDAP_PARAM_ERROR;
+  }
+
+  gsize          sl = 0, nl = 0;
+  const guint8  *sd = g_bytes_get_data (soa, &sl);
+  const guint8  *nd = g_bytes_get_data (ns, &nl);
+  struct berval  sbv = { sl, (char *) sd };
+  struct berval  nbv = { nl, (char *) nd };
+  struct berval *vals[] = { &sbv, &nbv, NULL };
+
+  char    *oc[]   = { (char *) "top", (char *) "dnsNode", NULL };
+  LDAPMod  oc_mod = { LDAP_MOD_ADD, (char *) "objectClass", { .modv_strvals = oc } };
+  LDAPMod  rec    = { LDAP_MOD_ADD | LDAP_MOD_BVALUES, (char *) "dnsRecord",
+                      { .modv_bvals = vals } };
+  LDAPMod *mods[] = { &oc_mod, &rec, NULL };
+
+  char *apex = sbv_dn_build ("DC", "@", zone_dn);
+  int   rc   = ldap_add_ext_s (ld, apex, mods, NULL, NULL);
+  g_free (apex);
+  g_bytes_unref (soa);
+  g_bytes_unref (ns);
+  return rc;
+}
+
+/* Creates the zone. Removes the zone object again if its "@" node
+ * can't be added. */
+static GError *
+zone_create (LDAP *ld, const char *base, ZoneOp *op)
+{
+  char      *forest = NULL;
+  char      *host   = NULL;
+  GError    *err    = NULL;
+  read_root_dse (ld, base, &forest, &host);
+
+  GPtrArray *zones = list_all_zones (ld, base, forest);
+  for (guint i = 0; i < zones->len && !err; i++) {
+    SbvDnsZone *z = g_ptr_array_index (zones, i);
+    if (g_ascii_strcasecmp (z->name, op->name) == 0)
+      err = g_error_new (SBV_ERROR, SBV_ERROR_LDAP,
+                         "The zone %s already exists in the %s partition.",
+                         z->name, z->partition);
+  }
+  g_ptr_array_unref (zones);
+  if (!err && !host)
+    err = g_error_new (SBV_ERROR, SBV_ERROR_LDAP,
+                       "Couldn't read the DC's host name for the zone's NS record.");
+
+  if (!err) {
+    char *container = zone_container (op->partition, base, forest);
+    char *zone_dn   = sbv_dn_build ("DC", op->name, container);
+    int   rc        = add_zone_object (ld, zone_dn);
+    if (rc != LDAP_SUCCESS) {
+      err = ldap_error (ld, rc, "Couldn't create the zone");
+    } else if ((rc = add_apex (ld, zone_dn, host)) != LDAP_SUCCESS) {
+      err = ldap_error (ld, rc, "Couldn't add the zone's SOA and NS records");
+      tree_delete (ld, zone_dn);
+    }
+    g_free (zone_dn);
+    g_free (container);
+  }
+  g_free (forest);
+  g_free (host);
+  return err;
+}
+
+/* Deletes the zone and its records, unless AD needs it. */
+static GError *
+zone_delete (LDAP *ld, const char *base, ZoneOp *op)
+{
+  char    *forest = NULL;
+  char    *host   = NULL;
+  read_root_dse (ld, base, &forest, &host);
+  char    *name   = sbv_dn_rdn_value (op->zone_dn);
+  gboolean ad     = name && is_ad_zone (name, base, forest);
+  g_free (forest);
+  g_free (host);
+
+  GError *err = NULL;
+  if (ad) {
+    err = g_error_new (SBV_ERROR, SBV_ERROR_LDAP,
+                       "%s holds the records AD needs, so Sambervise won't delete it.",
+                       name);
+  } else {
+    int rc = tree_delete (ld, op->zone_dn);
+    if (rc != LDAP_SUCCESS) err = ldap_error (ld, rc, "Couldn't delete the zone");
+  }
+  g_free (name);
+  return err;
+}
+
+/* Worker: runs a zone create or delete. Runs on a GTask thread. */
+static void
+zone_op_thread (GTask *task, gpointer source, gpointer task_data,
+                GCancellable *cancellable)
+{
+  SbvConnection *conn = SBV_CONNECTION (source);
+  ZoneOp        *op   = task_data;
+  (void) cancellable;
+
+  LDAP *ld = sbv_connection_acquire_ldap (conn);
+  if (!ld) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_CONNECTION, "Not connected");
+    return;
+  }
+  const char *base = sbv_connection_get_base_dn (conn);
+  GError     *err  = op->zone_dn ? zone_delete (ld, base, op) : zone_create (ld, base, op);
+  sbv_connection_release_ldap (conn);
+
+  if (err) g_task_return_error (task, err);
+  else     g_task_return_boolean (task, TRUE);
+}
+
+/* Starts a zone operation on a worker thread. Takes ownership of `op`. */
+static void
+start_zone_op (SbvConnection *conn, ZoneOp *op, GCancellable *cancellable,
+               GAsyncReadyCallback callback, gpointer user_data)
+{
+  GTask *task = g_task_new (conn, cancellable, callback, user_data);
+  g_task_set_task_data (task, op, (GDestroyNotify) zone_op_free);
+  g_task_run_in_thread (task, zone_op_thread);
+  g_object_unref (task);
+}
+
+void
+sbv_dns_zone_create_async (SbvConnection *conn, const char *name,
+                           const char *partition, GCancellable *cancellable,
+                           GAsyncReadyCallback callback, gpointer user_data)
+{
+  ZoneOp *op    = g_new0 (ZoneOp, 1);
+  op->name      = g_strdup (name);
+  op->partition = g_strdup (partition);
+  start_zone_op (conn, op, cancellable, callback, user_data);
+}
+
+void
+sbv_dns_zone_delete_async (SbvConnection *conn, const char *zone_dn,
+                           GCancellable *cancellable,
+                           GAsyncReadyCallback callback, gpointer user_data)
+{
+  ZoneOp *op  = g_new0 (ZoneOp, 1);
+  op->zone_dn = g_strdup (zone_dn);
+  start_zone_op (conn, op, cancellable, callback, user_data);
+}
+
+gboolean
+sbv_dns_zone_change_finish (SbvConnection *conn, GAsyncResult *result, GError **error)
+{
+  (void) conn;
+  return g_task_propagate_boolean (G_TASK (result), error);
 }
 
 /* ── Records ────────────────────────────────────────────────────────────── */
@@ -422,7 +709,10 @@ check_conflicts (GPtrArray *existing, guint16 type, GBytes *candidate)
       sbv_dns_record_free (r);
       continue;
     }
-    if (r->type == type && cand && g_ascii_strcasecmp (r->value, cand->value) == 0)
+    gboolean same = cand && r->type == type
+                 && (type == SBV_DNS_TYPE_TXT ? strcmp (r->value, cand->value)
+                                              : g_ascii_strcasecmp (r->value, cand->value)) == 0;
+    if (same)
       err = g_error_new (SBV_ERROR, SBV_ERROR_LDAP, "That record already exists.");
     else if (type == SBV_DNS_TYPE_CNAME)
       err = g_error_new (SBV_ERROR, SBV_ERROR_LDAP,
@@ -532,7 +822,18 @@ do_delete (LDAP *ld, ChangeData *d)
   gboolean is_apex = g_strcmp0 (name, "@") == 0;
   g_free (name);
   guint    live    = live_count (existing);
+  guint    ns      = 0;
+  for (guint i = 0; i < existing->len; i++) {
+    gsize         len = 0;
+    const guint8 *v   = g_bytes_get_data (g_ptr_array_index (existing, i), &len);
+    if (len >= 4 && (v[2] | (v[3] << 8)) == SBV_DNS_TYPE_NS) ns++;
+  }
   g_ptr_array_unref (existing);
+
+  if (is_apex && d->type == SBV_DNS_TYPE_NS && ns <= 1)
+    return g_error_new (SBV_ERROR, SBV_ERROR_LDAP,
+                        "This is the zone's only NS record. Add another NS "
+                        "record before deleting this one.");
 
   if (live <= 1 && !is_apex) {
     rc = ldap_delete_ext_s (ld, d->node_dn, NULL, NULL);

@@ -7,6 +7,9 @@ struct _SbvGroup {
   char    *sam;
   char    *display_name;
   char    *description;
+  char    *mail;
+  char    *mail_display_name;   /* displayName */
+  char   **proxy_addresses;     /* GStrv, owned */
   gint32   group_type;
   char   **members;    /* GStrv of member DNs, owned */
   /* RFC2307 / POSIX */
@@ -27,6 +30,9 @@ sbv_group_finalize (GObject *object)
   g_free (self->sam);
   g_free (self->display_name);
   g_free (self->description);
+  g_free (self->mail);
+  g_free (self->mail_display_name);
+  g_strfreev (self->proxy_addresses);
   g_strfreev (self->members);
   g_strfreev (self->member_uid);
   g_clear_pointer (&self->ldap_attrs, g_hash_table_unref);
@@ -47,6 +53,9 @@ const char *sbv_group_get_sam          (SbvGroup *self) { return self->sam; }
 const char *sbv_group_get_display_name (SbvGroup *self) { return self->display_name; }
 const char *sbv_group_get_description  (SbvGroup *self) { return self->description; }
 gint32      sbv_group_get_group_type   (SbvGroup *self) { return self->group_type; }
+const char *sbv_group_get_mail         (SbvGroup *self) { return self->mail; }
+const char *sbv_group_get_mail_display_name (SbvGroup *self) { return self->mail_display_name; }
+const char * const *sbv_group_get_proxy_addresses (SbvGroup *self) { return (const char * const *) self->proxy_addresses; }
 
 const char * const *
 sbv_group_get_members (SbvGroup *self)
@@ -66,6 +75,9 @@ void sbv_group_set_dn           (SbvGroup *self, const char *v) { g_free (self->
 void sbv_group_set_sam          (SbvGroup *self, const char *v) { g_free (self->sam);          self->sam          = g_strdup (v); }
 void sbv_group_set_display_name (SbvGroup *self, const char *v) { g_free (self->display_name); self->display_name = g_strdup (v); }
 void sbv_group_set_description  (SbvGroup *self, const char *v) { g_free (self->description);  self->description  = g_strdup (v); }
+void sbv_group_set_mail         (SbvGroup *self, const char *v) { g_free (self->mail);  self->mail  = g_strdup (v); }
+void sbv_group_set_mail_display_name (SbvGroup *self, const char *v) { g_free (self->mail_display_name); self->mail_display_name = g_strdup (v); }
+void sbv_group_set_proxy_addresses   (SbvGroup *self, char **v) { g_strfreev (self->proxy_addresses); self->proxy_addresses = v; }
 void sbv_group_set_group_type   (SbvGroup *self, gint32      v) { self->group_type = v; }
 
 void

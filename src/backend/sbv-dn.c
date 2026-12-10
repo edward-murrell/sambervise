@@ -202,3 +202,19 @@ sbv_dn_path_components (const char *dn, const char *base)
   g_ptr_array_free (parts, TRUE);
   return out;
 }
+
+char *
+sbv_ldap_filter_escape (const char *value)
+{
+  GString *out = g_string_new (NULL);
+  for (const char *p = value ? value : ""; *p; p++) {
+    switch (*p) {
+      case '*':  g_string_append (out, "\\2a"); break;
+      case '(':  g_string_append (out, "\\28"); break;
+      case ')':  g_string_append (out, "\\29"); break;
+      case '\\': g_string_append (out, "\\5c"); break;
+      default:   g_string_append_c (out, *p);   break;
+    }
+  }
+  return g_string_free (out, FALSE);
+}

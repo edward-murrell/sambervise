@@ -185,6 +185,143 @@ test_malformed (void)
   g_assert_null (sbv_dns_record_parse (trunc, sizeof trunc));
 }
 
+/* Builds `value` as `type`, then decodes it and returns the text the
+ * list would show. NULL when the build fails. Caller frees. */
+static char *
+round_trip (guint16 type, const char *value)
+{
+  GError *err = NULL;
+  GBytes *b   = sbv_dns_record_build (type, value, 900, 1, &err);
+  if (!b) {
+    g_clear_error (&err);
+    return NULL;
+  }
+  gsize         len = 0;
+  const guint8 *d   = g_bytes_get_data (b, &len);
+  SbvDnsRecord *r   = sbv_dns_record_parse (d, len);
+  char         *out = r ? g_strdup (r->value) : NULL;
+  sbv_dns_record_free (r);
+  g_bytes_unref (b);
+  return out;
+}
+
+/* MX, SRV and NS take the same text the list shows, and bad input
+ * fails. */
+static void
+test_mx_srv_ns (void)
+{
+  char *v;
+  v = round_trip (SBV_DNS_TYPE_MX, "10 mail.example.com.");
+  g_assert_cmpstr (v, ==, "10 mail.example.com");
+  g_free (v);
+  v = round_trip (SBV_DNS_TYPE_SRV, " 0 100 389  dc1.example.com ");
+  g_assert_cmpstr (v, ==, "0 100 389 dc1.example.com");
+  g_free (v);
+  v = round_trip (SBV_DNS_TYPE_NS, "ns1.example.com");
+  g_assert_cmpstr (v, ==, "ns1.example.com");
+  g_free (v);
+
+  /* MX data: preference big-endian, then the count name. */
+  GBytes       *b   = sbv_dns_record_build (SBV_DNS_TYPE_MX, "258 m.x", 900, 1, NULL);
+  gsize         len = 0;
+  const guint8 *d   = g_bytes_get_data (b, &len);
+  g_assert_cmpuint (d[2], ==, 15);
+  g_assert_cmpuint (d[24], ==, 1);
+  g_assert_cmpuint (d[25], ==, 2);
+  g_bytes_unref (b);
+
+  g_assert_null (round_trip (SBV_DNS_TYPE_MX, "mail.example.com"));
+  g_assert_null (round_trip (SBV_DNS_TYPE_MX, "70000 mail.example.com"));
+  g_assert_null (round_trip (SBV_DNS_TYPE_MX, "-1 mail.example.com"));
+  g_assert_null (round_trip (SBV_DNS_TYPE_SRV, "0 100 dc1.example.com"));
+  g_assert_null (round_trip (SBV_DNS_TYPE_SRV, "0 100 389"));
+  g_assert_null (round_trip (SBV_DNS_TYPE_NS, "bad name"));
+}
+
+/* TXT: plain text becomes one string, quoted text keeps its strings and
+ * escapes, and what the list shows builds the same record again. */
+static void
+test_txt (void)
+{
+  char *v;
+  v = round_trip (SBV_DNS_TYPE_TXT, "v=spf1 mx -all");
+  g_assert_cmpstr (v, ==, "\"v=spf1 mx -all\"");
+  char *again = round_trip (SBV_DNS_TYPE_TXT, v);
+  g_assert_cmpstr (again, ==, v);
+  g_free (again);
+  g_free (v);
+
+  v = round_trip (SBV_DNS_TYPE_TXT, "\"one\" \"two \\\"q\\\" \\\\\"");
+  g_assert_cmpstr (v, ==, "\"one\" \"two \\\"q\\\" \\\\\"");
+  g_free (v);
+
+  /* 300 plain bytes split into 255 and 45. */
+  char *big = g_strnfill (300, 'k');
+  GBytes       *b   = sbv_dns_record_build (SBV_DNS_TYPE_TXT, big, 900, 1, NULL);
+  gsize         len = 0;
+  const guint8 *d   = g_bytes_get_data (b, &len);
+  g_assert_cmpuint (len, ==, 24 + 1 + 255 + 1 + 45);
+  g_assert_cmpuint (d[24], ==, 255);
+  g_assert_cmpuint (d[24 + 256], ==, 45);
+  g_bytes_unref (b);
+  g_free (big);
+
+  g_assert_null (round_trip (SBV_DNS_TYPE_TXT, ""));
+  g_assert_null (round_trip (SBV_DNS_TYPE_TXT, "\"open"));
+  g_assert_null (round_trip (SBV_DNS_TYPE_TXT, "\"a\"\"b\""));
+  g_assert_null (round_trip (SBV_DNS_TYPE_TXT, "\"a\" b"));
+}
+
+/* Zone names: lower case, no trailing dot, and networks become reverse
+ * zones. */
+static void
+test_zone_names (void)
+{
+  struct { const char *in, *out; } ok[] = {
+    { "Example.ORG.",       "example.org" },
+    { " lab.test ",         "lab.test" },
+    { "192.168.9.0/24",     "9.168.192.in-addr.arpa" },
+    { "10.0.0.0/8",         "10.in-addr.arpa" },
+    { "172.16.0.0/16",      "16.172.in-addr.arpa" },
+    { "2001:db8::/32",      "8.b.d.0.1.0.0.2.ip6.arpa" },
+    { "fd12:3456:789a::/48","a.9.8.7.6.5.4.3.2.1.d.f.ip6.arpa" },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (ok); i++) {
+    char *err = NULL;
+    char *n   = sbv_dns_zone_name_normalise (ok[i].in, &err);
+    g_assert_null (err);
+    g_assert_cmpstr (n, ==, ok[i].out);
+    g_free (n);
+  }
+  const char *bad[] = { "", ".", "a..b", "192.168.9.1/24", "192.168.0.0/20",
+                        "10.0.0.0/32", "2001:db8::/33", "has space" };
+  for (guint i = 0; i < G_N_ELEMENTS (bad); i++) {
+    char *err = NULL;
+    g_assert_null (sbv_dns_zone_name_normalise (bad[i], &err));
+    g_assert_nonnull (err);
+    g_free (err);
+  }
+}
+
+/* A built SOA decodes and its serial can be read back. */
+static void
+test_soa_build (void)
+{
+  GBytes *soa = sbv_dns_soa_build ("dc1.example.com", "hostmaster.example.com",
+                                   1, 900, 600, 86400, 3600, 3600);
+  guint32 serial = 0;
+  g_assert_true (sbv_dns_soa_serial (soa, &serial));
+  g_assert_cmpuint (serial, ==, 1);
+  gsize         len = 0;
+  const guint8 *d   = g_bytes_get_data (soa, &len);
+  SbvDnsRecord *r   = sbv_dns_record_parse (d, len);
+  g_assert_cmpstr (r->value, ==, "dc1.example.com hostmaster.example.com serial 1 "
+                                 "refresh 900 retry 600 expire 86400 minimum 3600");
+  g_assert_cmpuint (r->rank, ==, SBV_DNS_RANK_ZONE);
+  sbv_dns_record_free (r);
+  g_bytes_unref (soa);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -195,5 +332,9 @@ main (int argc, char *argv[])
   g_test_add_func ("/dns/names",           test_names);
   g_test_add_func ("/dns/value-hint",      test_value_hint);
   g_test_add_func ("/dns/malformed",       test_malformed);
+  g_test_add_func ("/dns/mx-srv-ns",       test_mx_srv_ns);
+  g_test_add_func ("/dns/txt",             test_txt);
+  g_test_add_func ("/dns/zone-names",      test_zone_names);
+  g_test_add_func ("/dns/soa-build",       test_soa_build);
   return g_test_run ();
 }

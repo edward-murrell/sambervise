@@ -2,6 +2,7 @@
 #include "../sbv-error.h"
 
 #include <arpa/inet.h>
+#include <gio/gio.h>
 #include <string.h>
 
 /* Layout of the fixed header before the record data (MS-DNSP 2.3.2.2).
@@ -184,7 +185,11 @@ data_text (guint16 type, const guint8 *d, gsize len)
         }
         if (s->len) g_string_append_c (s, ' ');
         g_string_append_c (s, '"');
-        g_string_append_len (s, (const char *) d + pos, l);
+        for (guint i = 0; i < l; i++) {
+          char c = (char) d[pos + i];
+          if (c == '"' || c == '\\') g_string_append_c (s, '\\');
+          g_string_append_c (s, c);
+        }
         g_string_append_c (s, '"');
         pos += l;
       }
@@ -249,8 +254,19 @@ sbv_dns_type_name (guint16 type)
 gboolean
 sbv_dns_type_editable (guint16 type)
 {
-  return type == SBV_DNS_TYPE_A || type == SBV_DNS_TYPE_AAAA
-      || type == SBV_DNS_TYPE_CNAME || type == SBV_DNS_TYPE_PTR;
+  switch (type) {
+    case SBV_DNS_TYPE_A:
+    case SBV_DNS_TYPE_AAAA:
+    case SBV_DNS_TYPE_CNAME:
+    case SBV_DNS_TYPE_PTR:
+    case SBV_DNS_TYPE_NS:
+    case SBV_DNS_TYPE_MX:
+    case SBV_DNS_TYPE_SRV:
+    case SBV_DNS_TYPE_TXT:
+      return TRUE;
+    default:
+      return FALSE;
+  }
 }
 
 gboolean
@@ -275,6 +291,107 @@ sbv_dns_name_valid (const char *name, gboolean allow_at)
     if (++label > 63) return FALSE;
   }
   return label > 0;
+}
+
+/* Appends a big-endian 16-bit value. */
+static void
+append_be16 (GByteArray *buf, guint16 v)
+{
+  guint8 b[2] = { (guint8) (v >> 8), (guint8) v };
+  g_byte_array_append (buf, b, 2);
+}
+
+/* Reads a whole number from 0 to 65535 at `*p` and skips the spaces
+ * after it. Returns FALSE when there isn't one. */
+static gboolean
+take_u16 (const char **p, guint16 *out)
+{
+  const char *s = *p;
+  if (!g_ascii_isdigit (*s)) return FALSE;
+  guint v = 0;
+  while (g_ascii_isdigit (*s)) {
+    v = v * 10 + (guint) (*s++ - '0');
+    if (v > 65535) return FALSE;
+  }
+  if (*s && *s != ' ' && *s != '\t') return FALSE;
+  while (*s == ' ' || *s == '\t') s++;
+  *p  = s;
+  *out = (guint16) v;
+  return TRUE;
+}
+
+/* Copies a host name with any spaces around it removed. Returns NULL
+ * when it isn't a valid name. Caller frees. */
+static char *
+take_host (const char *p)
+{
+  char *h = g_strstrip (g_strdup (p));
+  if (!sbv_dns_name_valid (h, FALSE)) {
+    g_free (h);
+    return NULL;
+  }
+  return h;
+}
+
+/* Appends TXT text as length-prefixed strings. Text that starts with a
+ * quote is one or more quoted strings, where \" and \\ stand for a quote
+ * and a backslash. Other text is one string, split every 255 bytes.
+ * Returns FALSE with `*why` set when the quotes don't match up. */
+static gboolean
+append_txt (GByteArray *buf, const char *text, const char **why)
+{
+  const char *p = text;
+  while (*p == ' ' || *p == '\t') p++;
+  if (!*p) {
+    *why = "Enter the text.";
+    return FALSE;
+  }
+
+  if (*p != '"') {
+    char  *t = g_strstrip (g_strdup (p));
+    gsize  n = strlen (t);
+    for (gsize off = 0; off < n; off += 255) {
+      guint8 l = (guint8) MIN (255, n - off);
+      g_byte_array_append (buf, &l, 1);
+      g_byte_array_append (buf, (const guint8 *) t + off, l);
+    }
+    g_free (t);
+    return TRUE;
+  }
+
+  while (*p) {
+    if (*p != '"') {
+      *why = "Put each string in quotes, separated by spaces.";
+      return FALSE;
+    }
+    p++;
+    GString *s = g_string_new (NULL);
+    while (*p && *p != '"') {
+      if (*p == '\\' && p[1]) p++;
+      g_string_append_c (s, *p++);
+    }
+    if (*p != '"') {
+      g_string_free (s, TRUE);
+      *why = "A quoted string has no closing quote.";
+      return FALSE;
+    }
+    p++;
+    if (s->len > 255) {
+      g_string_free (s, TRUE);
+      *why = "Each quoted string can be at most 255 bytes.";
+      return FALSE;
+    }
+    guint8 l = (guint8) s->len;
+    g_byte_array_append (buf, &l, 1);
+    g_byte_array_append (buf, (const guint8 *) s->str, l);
+    g_string_free (s, TRUE);
+    if (*p && *p != ' ' && *p != '\t') {
+      *why = "Put a space between quoted strings.";
+      return FALSE;
+    }
+    while (*p == ' ' || *p == '\t') p++;
+  }
+  return TRUE;
 }
 
 GBytes *
@@ -303,9 +420,50 @@ sbv_dns_record_build (guint16 type, const char *value, guint32 ttl,
     }
     case SBV_DNS_TYPE_CNAME:
     case SBV_DNS_TYPE_PTR:
-      if (!sbv_dns_name_valid (v, FALSE)) goto bad_value;
-      append_count_name (buf, v);
+    case SBV_DNS_TYPE_NS: {
+      char *host = take_host (v);
+      if (!host) goto bad_value;
+      append_count_name (buf, host);
+      g_free (host);
       break;
+    }
+    case SBV_DNS_TYPE_MX: {
+      const char *p = v;
+      guint16     pref;
+      char       *host = take_u16 (&p, &pref) ? take_host (p) : NULL;
+      if (!host) goto bad_value;
+      append_be16 (buf, pref);
+      append_count_name (buf, host);
+      g_free (host);
+      break;
+    }
+    case SBV_DNS_TYPE_SRV: {
+      const char *p = v;
+      guint16     prio, weight, port;
+      char       *host = take_u16 (&p, &prio) && take_u16 (&p, &weight)
+                         && take_u16 (&p, &port) ? take_host (p) : NULL;
+      if (!host) goto bad_value;
+      append_be16 (buf, prio);
+      append_be16 (buf, weight);
+      append_be16 (buf, port);
+      append_count_name (buf, host);
+      g_free (host);
+      break;
+    }
+    case SBV_DNS_TYPE_TXT: {
+      const char *why = NULL;
+      if (!append_txt (buf, v, &why)) {
+        g_byte_array_free (buf, TRUE);
+        g_set_error_literal (error, SBV_ERROR, SBV_ERROR_LDAP, why);
+        return NULL;
+      }
+      if (buf->len - HDR_LEN > 65535) {
+        g_byte_array_free (buf, TRUE);
+        g_set_error_literal (error, SBV_ERROR, SBV_ERROR_LDAP, "The text is too long.");
+        return NULL;
+      }
+      break;
+    }
     default:
       g_byte_array_free (buf, TRUE);
       g_set_error (error, SBV_ERROR, SBV_ERROR_LDAP,
@@ -327,11 +485,31 @@ sbv_dns_record_build (guint16 type, const char *value, guint32 ttl,
 
 bad_value:
   g_byte_array_free (buf, TRUE);
-  g_set_error (error, SBV_ERROR, SBV_ERROR_LDAP,
-               type == SBV_DNS_TYPE_A    ? "Enter an IPv4 address, such as 192.168.1.10."
-             : type == SBV_DNS_TYPE_AAAA ? "Enter an IPv6 address, such as fd00::10."
-                                         : "Enter a host name, such as host.example.com.");
+  g_set_error_literal (error, SBV_ERROR, SBV_ERROR_LDAP,
+      type == SBV_DNS_TYPE_A    ? "Enter an IPv4 address, such as 192.168.1.10."
+    : type == SBV_DNS_TYPE_AAAA ? "Enter an IPv6 address, such as fd00::10."
+    : type == SBV_DNS_TYPE_MX   ? "Enter a preference and a mail server, such as "
+                                  "\"10 mail.example.com\"."
+    : type == SBV_DNS_TYPE_SRV  ? "Enter priority, weight, port and target, such as "
+                                  "\"0 100 389 dc1.example.com\"."
+                                : "Enter a host name, such as host.example.com.");
   return NULL;
+}
+
+const char *
+sbv_dns_value_format (guint16 type)
+{
+  switch (type) {
+    case SBV_DNS_TYPE_A:     return "An IPv4 address.";
+    case SBV_DNS_TYPE_AAAA:  return "An IPv6 address.";
+    case SBV_DNS_TYPE_CNAME: return "The host name this name is an alias for.";
+    case SBV_DNS_TYPE_PTR:   return "The host name this address belongs to.";
+    case SBV_DNS_TYPE_NS:    return "The host name of a name server for this name.";
+    case SBV_DNS_TYPE_MX:    return "Preference, then mail server. Lower preferences are tried first.";
+    case SBV_DNS_TYPE_SRV:   return "Priority, weight, port, then target host.";
+    case SBV_DNS_TYPE_TXT:   return "Plain text, or several \"quoted\" \"strings\".";
+    default:                 return "";
+  }
 }
 
 char *
@@ -351,7 +529,13 @@ sbv_dns_value_hint (guint16 type, const char *sample)
                               (a[4] << 8) | a[5], (a[6] << 8) | a[7]);
     return g_strdup ("fd00::10");
   }
-  return g_strdup ("host.example.com");
+  switch (type) {
+    case SBV_DNS_TYPE_MX:  return g_strdup ("10 mail.example.com");
+    case SBV_DNS_TYPE_SRV: return g_strdup ("0 100 389 dc1.example.com");
+    case SBV_DNS_TYPE_TXT: return g_strdup ("v=spf1 mx -all");
+    case SBV_DNS_TYPE_NS:  return g_strdup ("ns1.example.com");
+    default:               return g_strdup ("host.example.com");
+  }
 }
 
 gboolean
@@ -376,4 +560,98 @@ sbv_dns_soa_with_serial (GBytes *raw, guint32 serial)
   put_le32 (d + 8, serial);
   put_be32 (d + HDR_LEN, serial);
   return g_bytes_new_take (d, len);
+}
+
+GBytes *
+sbv_dns_soa_build (const char *mname, const char *rname, guint32 serial,
+                   guint32 refresh, guint32 retry, guint32 expire,
+                   guint32 minimum, guint32 ttl)
+{
+  GByteArray *buf = g_byte_array_sized_new (96);
+  guint8      hdr[HDR_LEN] = { 0 };
+  g_byte_array_append (buf, hdr, HDR_LEN);
+
+  guint8 nums[20];
+  put_be32 (nums,      serial);
+  put_be32 (nums + 4,  refresh);
+  put_be32 (nums + 8,  retry);
+  put_be32 (nums + 12, expire);
+  put_be32 (nums + 16, minimum);
+  g_byte_array_append (buf, nums, sizeof nums);
+  append_count_name (buf, mname);
+  append_count_name (buf, rname);
+
+  guint8 *h        = buf->data;
+  guint16 data_len = (guint16) (buf->len - HDR_LEN);
+  h[0] = (guint8) data_len;
+  h[1] = (guint8) (data_len >> 8);
+  h[2] = SBV_DNS_TYPE_SOA;
+  h[4] = 5;
+  h[5] = SBV_DNS_RANK_ZONE;
+  put_le32 (h + 8, serial);
+  put_be32 (h + 12, ttl);
+  return g_byte_array_free_to_bytes (buf);
+}
+
+/* Turns a network such as 192.168.9.0/24 into its reverse zone name.
+ * Returns NULL with `*error` set when it isn't a network on a whole
+ * octet (IPv4) or nibble (IPv6). Caller frees. */
+static char *
+reverse_zone (const char *text, char **error)
+{
+  GInetAddressMask *mask = g_inet_address_mask_new_from_string (text, NULL);
+  if (!mask) {
+    *error = g_strdup ("Use a network such as 192.168.9.0/24, with no host bits set.");
+    return NULL;
+  }
+  GInetAddress *addr  = g_inet_address_mask_get_address (mask);
+  guint         len   = g_inet_address_mask_get_length (mask);
+  const guint8 *bytes = g_inet_address_to_bytes (addr);
+  gboolean      v4    = g_inet_address_get_family (addr) == G_SOCKET_FAMILY_IPV4;
+  GString      *out   = g_string_new (NULL);
+
+  if (v4 && (len == 0 || len % 8 != 0 || len > 24)) {
+    *error = g_strdup ("An IPv4 reverse zone needs a /8, /16 or /24 network.");
+  } else if (!v4 && (len == 0 || len % 4 != 0 || len > 124)) {
+    *error = g_strdup ("An IPv6 reverse zone needs a prefix length that is a "
+                       "multiple of 4, such as /48 or /64.");
+  } else if (v4) {
+    for (int i = (int) len / 8 - 1; i >= 0; i--)
+      g_string_append_printf (out, "%u.", bytes[i]);
+    g_string_append (out, "in-addr.arpa");
+  } else {
+    for (int i = (int) len / 4 - 1; i >= 0; i--) {
+      guint8 b = bytes[i / 2];
+      g_string_append_printf (out, "%x.", i % 2 ? b & 0x0F : b >> 4);
+    }
+    g_string_append (out, "ip6.arpa");
+  }
+  g_object_unref (mask);
+  if (*error) {
+    g_string_free (out, TRUE);
+    return NULL;
+  }
+  return g_string_free (out, FALSE);
+}
+
+char *
+sbv_dns_zone_name_normalise (const char *text, char **error)
+{
+  *error = NULL;
+  char *t = g_strstrip (g_ascii_strdown (text ? text : "", -1));
+  gsize n = strlen (t);
+  if (n && t[n - 1] == '.') t[--n] = '\0';
+
+  char *out = NULL;
+  if (n == 0)
+    *error = g_strdup ("Enter a zone name, such as example.com, or a network "
+                       "such as 192.168.9.0/24.");
+  else if (strchr (t, '/'))
+    out = reverse_zone (t, error);
+  else if (!sbv_dns_name_valid (t, FALSE) || t[0] == '.')
+    *error = g_strdup_printf ("\"%s\" isn't a valid zone name.", t);
+  else
+    out = g_strdup (t);
+  g_free (t);
+  return out;
 }

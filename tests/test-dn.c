@@ -178,6 +178,18 @@ test_dn_path_components (void)
   g_assert_null (sbv_dn_path_components ("DC=other,DC=com", base));
 }
 
+/* Filter values escape the RFC 4515 specials. */
+static void
+test_filter_escape (void)
+{
+  char *e = sbv_ldap_filter_escape ("a*b(c)d\\e");
+  g_assert_cmpstr (e, ==, "a\\2ab\\28c\\29d\\5ce");
+  g_free (e);
+  e = sbv_ldap_filter_escape ("sales@example.com");
+  g_assert_cmpstr (e, ==, "sales@example.com");
+  g_free (e);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -190,5 +202,6 @@ main (int argc, char *argv[])
   g_test_add_func ("/dn/equal",            test_dn_equal);
   g_test_add_func ("/dn/domain-name",      test_dn_domain_name);
   g_test_add_func ("/dn/path-components",  test_dn_path_components);
+  g_test_add_func ("/dn/filter-escape", test_filter_escape);
   return g_test_run ();
 }

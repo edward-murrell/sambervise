@@ -112,7 +112,7 @@ Bug fixes ship as a patch bump.
 
 ## Phase 3: DNS
 
-### R10. DNS management  *(first cut in 0.10.0)*
+### R10. DNS management  *(DONE, finished in the next release)*
 - Zones live in LDAP as `dnsZone` and `dnsNode` objects under the
   `DomainDnsZones` and `ForestDnsZones` partitions. No RPC needed.
 - Main work: parse and build the binary `dnsRecord` blobs (MS-DNSP).
@@ -123,8 +123,13 @@ Bug fixes ship as a patch bump.
   `src/model/sbv-dns-record.c`. Adds, edits and deletes A, AAAA, CNAME
   and PTR, and raises the SOA serial on each change. Other types are
   read-only.
+- Done next: add, edit and delete MX, SRV, TXT and NS. Create zones
+  (forward, or reverse from a network such as 192.168.9.0/24) in the
+  Domain or Forest partition, with the dNSProperty values, SOA and NS
+  that `samba-tool dns zonecreate` writes. Delete zones by tree delete,
+  except the domain's zone and `_msdcs`. Refuse deleting the last NS.
 - Open: create a PTR alongside a new A record, aging and scavenging
-  flags, and editing SRV, MX and TXT.
+  flags, and editing the SOA.
 
 ## Phase 4: Domain-level policy and structure
 
@@ -145,7 +150,7 @@ Bug fixes ship as a patch bump.
 - Not done: lockout end times in the Users page still use the domain
   lockout duration for users under a fine-grained policy.
 
-### R13. Sites and subnets  *(open)*
+### R13. Sites and subnets  *(DONE in 0.13.0)*
 - Start with a read-only view of which DC sits in which site.
 - Then create sites and subnets and assign subnets to sites, all in the
   Configuration partition.
@@ -181,10 +186,11 @@ Bug fixes ship as a patch bump.
 
 ## Skip or defer
 
-- Replication status and forcing replication. These need DRSUAPI RPC, and
-  `samba-tool drs showrepl` already covers them.
+- Forcing replication. This needs DRSUAPI RPC, and `samba-tool drs
+  replicate` already covers it. Replication status is done: the
+  Replication page reads each partition's `repsFrom` and `repsTo` over
+  LDAP (`src/backend/sbv-repl-backend.c`).
 - Trusts. Rare in Samba deployments.
-- Mail-enabled groups (#10). Scope kept below. Comes after Phases 1 to 3.
 
 # Completed and older items
 
@@ -320,13 +326,16 @@ Bug fixes ship as a patch bump.
 - Create dialog `ui/sbv-create-contact-dialog.{h,c}`: given/sn, mail, phone,
   container DN (defaults to `CN=Users,<base>`).
 
-### 10. Mail-enable groups (distribution lists)  *(deferred, see roadmap)*
+### 10. Mail-enable groups (distribution lists)  *(DONE, next release)*
 - Backend: extend `sbv_groups_update_async` to handle mail attributes
   (mail, proxyAddresses, displayName).
 - UI: "Mail" section in group detail pane with editable mail and
   proxyAddresses fields.
 - Note: requires Exchange for advanced mail routing; Samba 4 supports schema
   but not full mailbox/moderation features.
+- Done: Mail section on groups (mail, displayName, proxyAddresses) with a
+  check that no other object already has an address. Add Member also
+  offers contacts and groups.
 
 ## Bulk operations
 

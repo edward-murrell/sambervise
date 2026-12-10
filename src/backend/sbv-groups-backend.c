@@ -31,6 +31,7 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
   const char *attrs[] = {
     "distinguishedName", "sAMAccountName", "cn",
     "description", "groupType", "member",
+    "mail", "displayName", "proxyAddresses",
     /* RFC2307 / POSIX */
     "gidNumber", "memberUid",
     "objectSid",
@@ -69,6 +70,8 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
       GET_STR ("sAMAccountName",    sbv_group_set_sam)
       GET_STR ("cn",                sbv_group_set_display_name)
       GET_STR ("description",       sbv_group_set_description)
+      GET_STR ("mail",              sbv_group_set_mail)
+      GET_STR ("displayName",       sbv_group_set_mail_display_name)
 
 #undef GET_STR
 
@@ -85,6 +88,16 @@ list_thread (GTask *task, gpointer source, gpointer task_data,
         for (int i = 0; i < count; i++)
           members[i] = g_strndup (bv[i]->bv_val, bv[i]->bv_len);
         sbv_group_set_members (group, members);
+        ldap_value_free_len (bv);
+      }
+
+      bv = ldap_get_values_len (ld, entry, "proxyAddresses");
+      if (bv) {
+        int count = ldap_count_values_len (bv);
+        char **proxies = g_new0 (char *, count + 1);
+        for (int i = 0; i < count; i++)
+          proxies[i] = g_strndup (bv[i]->bv_val, bv[i]->bv_len);
+        sbv_group_set_proxy_addresses (group, proxies);
         ldap_value_free_len (bv);
       }
 
@@ -355,6 +368,174 @@ gboolean
 sbv_groups_set_unix_attrs_finish (SbvConnection *conn,
                                    GAsyncResult  *result,
                                    GError       **error)
+{
+  (void) conn;
+  return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+/* ── Mail attributes ────────────────────────────────────────────────────── */
+
+typedef struct {
+  char  *dn;
+  char  *mail;
+  char  *display_name;
+  char **proxies;
+} GroupMailData;
+
+/* Frees a mail update payload. */
+static void
+group_mail_data_free (GroupMailData *d)
+{
+  g_free (d->dn);
+  g_free (d->mail);
+  g_free (d->display_name);
+  g_strfreev (d->proxies);
+  g_free (d);
+}
+
+/* Fills `mod` to replace `attr` with `value`, or to clear it when
+ * `value` is NULL or empty. `vals` must hold two pointers. */
+static LDAPMod *
+replace_one (LDAPMod *mod, char **vals, const char *attr, char *value)
+{
+  vals[0] = (value && *value) ? value : NULL;
+  vals[1] = NULL;
+  mod->mod_op     = LDAP_MOD_REPLACE;
+  mod->mod_type   = (char *) attr;
+  mod->mod_values = vals[0] ? vals : NULL;
+  return mod;
+}
+
+/* Looks for another object that already has `address` as its mail or
+ * as an SMTP proxy address. Returns that object's DN, or NULL when there
+ * is none or the search fails. Caller frees. */
+static char *
+address_owner (LDAP *ld, const char *base, const char *self_dn, const char *address)
+{
+  char          *esc     = sbv_ldap_filter_escape (address);
+  char          *filter  = g_strdup_printf ("(|(mail=%s)(proxyAddresses=smtp:%s))", esc, esc);
+  char          *attrs[] = { (char *) "1.1", NULL };
+  struct timeval tv      = { 30, 0 };
+  LDAPMessage   *res     = NULL;
+  char          *owner   = NULL;
+
+  if (ldap_search_ext_s (ld, base, LDAP_SCOPE_SUBTREE, filter, attrs, 0,
+                         NULL, NULL, &tv, 0, &res) == LDAP_SUCCESS) {
+    for (LDAPMessage *e = ldap_first_entry (ld, res); e && !owner; e = ldap_next_entry (ld, e)) {
+      char *dn = ldap_get_dn (ld, e);
+      if (dn && !sbv_dn_equal (dn, self_dn)) owner = g_strdup (dn);
+      ldap_memfree (dn);
+    }
+  }
+  if (res) ldap_msgfree (res);
+  g_free (filter);
+  g_free (esc);
+  return owner;
+}
+
+/* Checks Email and every SMTP proxy address against the rest of the
+ * domain. Returns an error naming the first clash, or NULL. */
+static GError *
+check_address_clash (LDAP *ld, const char *base, GroupMailData *d)
+{
+  GPtrArray *addrs = g_ptr_array_new ();
+  if (d->mail && *d->mail) g_ptr_array_add (addrs, d->mail);
+  for (guint i = 0; d->proxies && d->proxies[i]; i++)
+    if (g_ascii_strncasecmp (d->proxies[i], "smtp:", 5) == 0)
+      g_ptr_array_add (addrs, d->proxies[i] + 5);
+
+  GError *err = NULL;
+  for (guint i = 0; i < addrs->len && !err; i++) {
+    const char *a     = g_ptr_array_index (addrs, i);
+    char       *owner = address_owner (ld, base, d->dn, a);
+    if (owner) {
+      char *name = sbv_dn_rdn_value (owner);
+      err = g_error_new (SBV_ERROR, SBV_ERROR_LDAP,
+                         "%s already uses %s. Each address can belong to one object only.",
+                         name ? name : owner, a);
+      g_free (name);
+      g_free (owner);
+    }
+  }
+  g_ptr_array_unref (addrs);
+  return err;
+}
+
+/* Worker: checks the addresses aren't in use elsewhere, then replaces
+ * mail, displayName and proxyAddresses in one modify. Runs on a GTask
+ * thread. */
+static void
+set_group_mail_thread (GTask *task, gpointer source, gpointer task_data,
+                       GCancellable *cancellable)
+{
+  SbvConnection *conn = SBV_CONNECTION (source);
+  GroupMailData *d    = task_data;
+  (void) cancellable;
+
+  LDAP *ld = sbv_connection_acquire_ldap (conn);
+  if (!ld) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_CONNECTION, "Not connected");
+    return;
+  }
+
+  GError *clash = check_address_clash (ld, sbv_connection_get_base_dn (conn), d);
+  if (clash) {
+    sbv_connection_release_ldap (conn);
+    g_task_return_error (task, clash);
+    return;
+  }
+
+  LDAPMod  m_mail, m_disp, m_proxy;
+  char    *v_mail[2], *v_disp[2];
+  replace_one (&m_mail, v_mail, "mail", d->mail);
+  replace_one (&m_disp, v_disp, "displayName", d->display_name);
+  m_proxy.mod_op     = LDAP_MOD_REPLACE;
+  m_proxy.mod_type   = (char *) "proxyAddresses";
+  m_proxy.mod_values = (d->proxies && d->proxies[0]) ? d->proxies : NULL;
+  LDAPMod *mods[] = { &m_mail, &m_disp, &m_proxy, NULL };
+
+  int   rc   = ldap_modify_ext_s (ld, d->dn, mods, NULL, NULL);
+  char *diag = NULL;
+  if (rc != LDAP_SUCCESS) ldap_get_option (ld, LDAP_OPT_DIAGNOSTIC_MESSAGE, &diag);
+  sbv_connection_release_ldap (conn);
+
+  if (rc == LDAP_SUCCESS) {
+    g_task_return_boolean (task, TRUE);
+  } else {
+    const char *why = ldap_err2string (rc);
+    g_task_return_new_error (task, SBV_ERROR, SBV_ERROR_LDAP,
+                             "Couldn't save the mail settings: %s%s%s%s", why,
+                             diag && *diag ? " (" : "", diag && *diag ? diag : "",
+                             diag && *diag ? ")" : "");
+  }
+  if (diag) ldap_memfree (diag);
+}
+
+void
+sbv_groups_set_mail_async (SbvConnection       *conn,
+                           SbvGroup            *group,
+                           const char          *mail,
+                           const char          *display_name,
+                           const char * const  *proxies,
+                           GCancellable        *cancellable,
+                           GAsyncReadyCallback  callback,
+                           gpointer             user_data)
+{
+  GroupMailData *d = g_new0 (GroupMailData, 1);
+  d->dn           = g_strdup (sbv_group_get_dn (group));
+  d->mail         = g_strdup (mail);
+  d->display_name = g_strdup (display_name);
+  d->proxies      = g_strdupv ((char **) proxies);
+
+  GTask *task = g_task_new (conn, cancellable, callback, user_data);
+  g_task_set_task_data (task, d, (GDestroyNotify) group_mail_data_free);
+  g_task_run_in_thread (task, set_group_mail_thread);
+  g_object_unref (task);
+}
+
+gboolean
+sbv_groups_set_mail_finish (SbvConnection *conn, GAsyncResult *result, GError **error)
 {
   (void) conn;
   return g_task_propagate_boolean (G_TASK (result), error);

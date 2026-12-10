@@ -9,6 +9,7 @@
 #include "sbv-ldap-panel.h"
 #include "sbv-domain-panel.h"
 #include "sbv-sites-panel.h"
+#include "sbv-repl-panel.h"
 #include "sbv-dns-panel.h"
 #include "../backend/sbv-idmap-hints.h"
 
@@ -29,6 +30,7 @@ struct _SbvWindow {
   GtkListBoxRow        *nav_ous_row;
   GtkListBoxRow        *nav_domain_row;
   GtkListBoxRow        *nav_sites_row;
+  GtkListBoxRow        *nav_repl_row;
   GtkListBoxRow        *nav_dns_row;
   GtkListBoxRow        *nav_ldap_row;
   GtkWidget            *nav_separator;
@@ -54,6 +56,7 @@ struct _SbvWindow {
   SbvLdapPanel         *ldap_panel;
   SbvDomainPanel       *domain_panel;
   SbvSitesPanel        *sites_panel;
+  SbvReplPanel         *repl_panel;
   SbvDnsPanel          *dns_panel;
 
   /* Right-click menu on the profile rows */
@@ -508,6 +511,8 @@ on_nav_row_selected (GtkListBox *lb, GtkListBoxRow *row, gpointer user_data)
     gtk_stack_set_visible_child_name (self->content_stack, "domain");
   else if (row == self->nav_sites_row)
     gtk_stack_set_visible_child_name (self->content_stack, "sites");
+  else if (row == self->nav_repl_row)
+    gtk_stack_set_visible_child_name (self->content_stack, "repl");
   else if (row == self->nav_dns_row)
     gtk_stack_set_visible_child_name (self->content_stack, "dns");
   else if (row == self->nav_ldap_row)
@@ -600,6 +605,7 @@ on_refresh_action (GtkWidget *widget, const char *action_name, GVariant *param)
   sbv_ous_panel_load       (self->ous_panel,       self->conn);
   sbv_domain_panel_load    (self->domain_panel,    self->conn);
   sbv_sites_panel_load     (self->sites_panel,     self->conn);
+  sbv_repl_panel_load      (self->repl_panel,      self->conn);
   sbv_dns_panel_load       (self->dns_panel,       self->conn);
   sbv_ldap_panel_refresh   (self->ldap_panel);
   sbv_idmap_hints_query_async (self->conn, self->active_profile, NULL,
@@ -642,6 +648,7 @@ sbv_window_on_connected (SbvWindow *self, SbvConnection *conn, SbvProfile *profi
   sbv_ous_panel_load       (self->ous_panel,       conn);
   sbv_domain_panel_load    (self->domain_panel,    conn);
   sbv_sites_panel_load     (self->sites_panel,     conn);
+  sbv_repl_panel_load      (self->repl_panel,      conn);
   sbv_dns_panel_load       (self->dns_panel,       conn);
   sbv_ldap_panel_load      (self->ldap_panel,      conn);
 
@@ -684,6 +691,7 @@ sbv_window_class_init (SbvWindowClass *klass)
   gtk_widget_class_bind_template_child (wc, SbvWindow, nav_ous_row);
   gtk_widget_class_bind_template_child (wc, SbvWindow, nav_domain_row);
   gtk_widget_class_bind_template_child (wc, SbvWindow, nav_sites_row);
+  gtk_widget_class_bind_template_child (wc, SbvWindow, nav_repl_row);
   gtk_widget_class_bind_template_child (wc, SbvWindow, nav_dns_row);
   gtk_widget_class_bind_template_child (wc, SbvWindow, nav_ldap_row);
   gtk_widget_class_bind_template_child (wc, SbvWindow, nav_separator);
@@ -722,6 +730,7 @@ sbv_window_init (SbvWindow *self)
   self->ldap_panel      = SBV_LDAP_PANEL      (sbv_ldap_panel_new ());
   self->domain_panel    = SBV_DOMAIN_PANEL    (sbv_domain_panel_new ());
   self->sites_panel     = SBV_SITES_PANEL     (sbv_sites_panel_new ());
+  self->repl_panel      = SBV_REPL_PANEL      (sbv_repl_panel_new ());
   self->dns_panel       = SBV_DNS_PANEL       (sbv_dns_panel_new ());
 
   gtk_stack_add_named (self->content_stack, GTK_WIDGET (self->users_panel),     "users");
@@ -731,6 +740,7 @@ sbv_window_init (SbvWindow *self)
   gtk_stack_add_named (self->content_stack, GTK_WIDGET (self->ous_panel),       "ous");
   gtk_stack_add_named (self->content_stack, GTK_WIDGET (self->domain_panel),    "domain");
   gtk_stack_add_named (self->content_stack, GTK_WIDGET (self->sites_panel),     "sites");
+  gtk_stack_add_named (self->content_stack, GTK_WIDGET (self->repl_panel),      "repl");
   gtk_stack_add_named (self->content_stack, GTK_WIDGET (self->dns_panel),       "dns");
   gtk_stack_add_named (self->content_stack, GTK_WIDGET (self->ldap_panel),      "ldap");
 

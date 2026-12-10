@@ -9,6 +9,9 @@
 #include "../model/sbv-group.h"
 #include "../model/sbv-user.h"
 #include "../model/sbv-search.h"
+#include "../model/sbv-mail.h"
+#include "../backend/sbv-contacts-backend.h"
+#include "../model/sbv-contact.h"
 
 #include <adwaita.h>
 #include <string.h>
@@ -36,6 +39,13 @@ struct _SbvGroupsPanel {
   GtkWidget     *detail_desc;
   GtkWidget     *detail_type;
   GtkWidget     *detail_scope;
+
+  /* Mail */
+  GtkWidget     *mail_entry;
+  GtkWidget     *mail_display_entry;
+  GtkWidget     *mail_proxy_view;
+  GtkWidget     *mail_save_btn;
+  GtkWidget     *mail_error;
 
   /* RFC2307 / POSIX */
   GtkWidget     *rfc_gid_entry;
@@ -222,6 +232,18 @@ on_row_selected (GtkListBox *lb, GtkListBoxRow *row, gpointer user_data)
                       (gt & GT_SECURITY) ? "Security" : "Distribution");
   gtk_label_set_text (GTK_LABEL (self->detail_scope), group_scope_string (gt));
 
+  /* Mail */
+  const char *mail = sbv_group_get_mail (group);
+  const char *mdn  = sbv_group_get_mail_display_name (group);
+  const char * const *proxies = sbv_group_get_proxy_addresses (group);
+  gtk_editable_set_text (GTK_EDITABLE (self->mail_entry), mail ? mail : "");
+  gtk_editable_set_text (GTK_EDITABLE (self->mail_display_entry), mdn ? mdn : "");
+  char *proxy_text = proxies ? g_strjoinv ("\n", (char **) proxies) : g_strdup ("");
+  gtk_text_buffer_set_text (gtk_text_view_get_buffer (GTK_TEXT_VIEW (self->mail_proxy_view)),
+                            proxy_text, -1);
+  g_free (proxy_text);
+  gtk_widget_set_visible (self->mail_error, FALSE);
+
   /* RFC2307 / POSIX */
   gint gid = sbv_group_get_gid_number (group);
   char *gid_str = (gid >= 0) ? g_strdup_printf ("%d", gid) : g_strdup ("");
@@ -373,37 +395,56 @@ populate_members (SbvGroupsPanel *self, SbvGroup *group)
 
 /* ── Add member dialog ──────────────────────────────────────────────────── */
 
+/* State for one Add Member dialog. One ref for the window and one per
+ * list load in flight. `alive` clears when the window goes. */
 typedef struct {
-  SbvGroupsPanel *panel;
+  SbvGroupsPanel *panel;        /* owned ref */
   GtkWindow      *dialog;
   GtkWidget      *list_box;
   GtkWidget      *spinner;
   GtkWidget      *add_btn;
   GtkWidget      *search_entry;
   char           *filter_text;
+  char           *group_dn;     /* the group members are added to */
+  GHashTable     *skip;         /* folded DNs already in the group */
+  int             pending;      /* list loads still running */
+  int             refs;
+  gboolean        alive;
 } AddMemberCtx;
 
+/* Drops one reference and frees the context on the last one. */
 static void
-add_ctx_free (AddMemberCtx *ctx)
+add_ctx_unref (AddMemberCtx *ctx)
 {
+  if (--ctx->refs > 0) return;
+  g_object_unref (ctx->panel);
   g_free (ctx->filter_text);
+  g_free (ctx->group_dn);
+  g_hash_table_unref (ctx->skip);
   g_free (ctx);
 }
 
-/* Shows a user in the Add Member dialog when the search text matches. */
+/* Shows a row in the Add Member dialog when the search text matches its
+ * name, account name or mail, or its kind. */
 static gboolean
 add_dialog_filter (GtkListBoxRow *row, gpointer user_data)
 {
-  AddMemberCtx *ctx  = user_data;
-  SbvUser      *user = g_object_get_data (G_OBJECT (row), "sbv-user");
-  if (!user) return TRUE;
-
-  const char *fields[] = {
-    sbv_user_get_display_name (user),
-    sbv_user_get_cn (user),
-    sbv_user_get_sam (user),
+  AddMemberCtx *ctx      = user_data;
+  const char   *fields[] = {
+    g_object_get_data (G_OBJECT (row), "sbv-name"),
+    g_object_get_data (G_OBJECT (row), "sbv-sub"),
+    g_object_get_data (G_OBJECT (row), "sbv-kind"),
   };
   return sbv_search_matches (ctx->filter_text, fields, G_N_ELEMENTS (fields));
+}
+
+/* Orders the dialog's rows by name. */
+static gint
+add_dialog_sort (GtkListBoxRow *a, GtkListBoxRow *b, gpointer user_data)
+{
+  (void) user_data;
+  return sbv_name_compare (g_object_get_data (G_OBJECT (a), "sbv-name"),
+                           g_object_get_data (G_OBJECT (b), "sbv-name"));
 }
 
 /* Re-runs the dialog's list filter when its search entry changes. */
@@ -416,7 +457,7 @@ on_add_dialog_search_changed (GtkSearchEntry *entry, gpointer user_data)
   gtk_list_box_invalidate_filter (GTK_LIST_BOX (ctx->list_box));
 }
 
-/* Enables Add only while a user is selected. Connected with
+/* Enables Add only while a row is selected. Connected with
  * g_signal_connect_object on the button, so GLib drops it once the button
  * is gone. The list box can outlive the button while the dialog closes. */
 static void
@@ -429,10 +470,10 @@ on_add_dialog_row_selected (GtkListBox *lb, GtkListBoxRow *row, gpointer user_da
 typedef struct {
   SbvGroupsPanel *panel;
   GtkWindow      *dialog;
-  char           *member_dn;   /* DN of user being added */
-  char           *member_name; /* friendly name for UI */
+  char           *member_dn;   /* DN of the member being added */
 } AddDoneCtx;
 
+/* Add completion: close the dialog and reload, or show the error. */
 static void
 on_add_member_done (GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -453,115 +494,206 @@ on_add_member_done (GObject *source, GAsyncResult *result, gpointer user_data)
 
   if (ctx->dialog)
     g_object_remove_weak_pointer (G_OBJECT (ctx->dialog), (gpointer *) &ctx->dialog);
+  g_object_unref (ctx->panel);
   g_free (ctx->member_dn);
-  g_free (ctx->member_name);
   g_free (ctx);
 }
 
+/* Add button: adds the selected row's object to the group. */
 static void
 on_add_btn_clicked (GtkButton *btn, gpointer user_data)
 {
   (void) btn;
-  AddMemberCtx *ctx = user_data;
+  AddMemberCtx  *ctx = user_data;
   GtkListBoxRow *row = gtk_list_box_get_selected_row (GTK_LIST_BOX (ctx->list_box));
-  SbvUser *selected  = row ? g_object_get_data (G_OBJECT (row), "sbv-user") : NULL;
-  if (!selected || !ctx->panel->conn || !ctx->panel->selected_group) return;
+  const char    *dn  = row ? g_object_get_data (G_OBJECT (row), "sbv-dn") : NULL;
+  if (!dn || !ctx->panel->conn || !ctx->panel->selected_group) return;
 
-  const char *dn = sbv_user_get_dn (selected);
-  if (!dn) return;
-
-  /* Friendly name for error reporting */
-  const char *disp = sbv_user_get_display_name (selected);
-  if (!disp || !*disp) disp = sbv_user_get_cn (selected);
-
-  AddDoneCtx *done_ctx   = g_new0 (AddDoneCtx, 1);
-  done_ctx->panel        = ctx->panel;
-  done_ctx->dialog       = ctx->dialog;
+  AddDoneCtx *done_ctx = g_new0 (AddDoneCtx, 1);
+  done_ctx->panel      = g_object_ref (ctx->panel);
+  done_ctx->dialog     = ctx->dialog;
   /* Cleared if the user closes the dialog before the add finishes. */
   g_object_add_weak_pointer (G_OBJECT (done_ctx->dialog),
                              (gpointer *) &done_ctx->dialog);
-  done_ctx->member_dn    = g_strdup (dn);
-  done_ctx->member_name  = g_strdup (disp ? disp : dn);
+  done_ctx->member_dn  = g_strdup (dn);
 
   gtk_widget_set_sensitive (ctx->add_btn, FALSE);
-
   sbv_groups_add_member_async (ctx->panel->conn, ctx->panel->selected_group,
-                                dn, NULL, on_add_member_done, done_ctx);
+                               dn, NULL, on_add_member_done, done_ctx);
 }
 
+/* Adds one row to the dialog, unless `dn` is the group itself or already
+ * a member. `sub` is a dim second column such as the account name. */
+static void
+add_dialog_row (AddMemberCtx *ctx, const char *dn, const char *name,
+                const char *sub, const char *kind)
+{
+  if (!dn) return;
+  char    *key  = g_utf8_casefold (dn, -1);
+  gboolean skip = g_hash_table_contains (ctx->skip, key);
+  g_free (key);
+  if (skip) return;
+
+  if (!name || !*name) name = sub && *sub ? sub : dn;
+  GtkWidget *row = gtk_list_box_row_new ();
+  g_object_set_data_full (G_OBJECT (row), "sbv-dn",   g_strdup (dn),   g_free);
+  g_object_set_data_full (G_OBJECT (row), "sbv-name", g_strdup (name), g_free);
+  g_object_set_data_full (G_OBJECT (row), "sbv-sub",  g_strdup (sub),  g_free);
+  g_object_set_data_full (G_OBJECT (row), "sbv-kind", g_strdup (kind), g_free);
+  gtk_widget_set_tooltip_text (row, dn);
+
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_top    (box, 6);
+  gtk_widget_set_margin_bottom (box, 6);
+  gtk_widget_set_margin_start  (box, 12);
+  gtk_widget_set_margin_end    (box, 12);
+
+  GtkWidget *name_lbl = gtk_label_new (name);
+  gtk_label_set_xalign (GTK_LABEL (name_lbl), 0);
+  gtk_label_set_ellipsize (GTK_LABEL (name_lbl), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand (name_lbl, TRUE);
+  gtk_box_append (GTK_BOX (box), name_lbl);
+
+  if (sub && *sub) {
+    GtkWidget *sub_lbl = gtk_label_new (sub);
+    gtk_label_set_ellipsize (GTK_LABEL (sub_lbl), PANGO_ELLIPSIZE_START);
+    gtk_label_set_max_width_chars (GTK_LABEL (sub_lbl), 28);
+    gtk_widget_add_css_class (sub_lbl, "dim-label");
+    gtk_box_append (GTK_BOX (box), sub_lbl);
+  }
+  GtkWidget *kind_lbl = gtk_label_new (kind);
+  gtk_label_set_width_chars (GTK_LABEL (kind_lbl), 7);
+  gtk_label_set_xalign (GTK_LABEL (kind_lbl), 1);
+  gtk_widget_add_css_class (kind_lbl, "dim-label");
+  gtk_widget_add_css_class (kind_lbl, "caption");
+  gtk_box_append (GTK_BOX (box), kind_lbl);
+
+  gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
+  gtk_list_box_append (GTK_LIST_BOX (ctx->list_box), row);
+}
+
+/* Marks one list load done, and hides the spinner after the last.
+ * Returns FALSE when the dialog has gone. The caller drops the load's
+ * reference. */
+static gboolean
+add_dialog_load_done (AddMemberCtx *ctx)
+{
+  gboolean alive = ctx->alive;
+  if (alive && --ctx->pending == 0)
+    gtk_widget_set_visible (ctx->spinner, FALSE);
+  return alive;
+}
+
+/* Users loaded: add a row for each. */
 static void
 on_add_dialog_users_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
 {
-  AddMemberCtx *ctx = user_data;
-  GError       *err = NULL;
+  AddMemberCtx *ctx   = user_data;
+  GError       *err   = NULL;
+  GListStore   *store = sbv_users_list_finish (SBV_CONNECTION (source), result, &err);
 
-  GListStore *store = sbv_users_list_finish (SBV_CONNECTION (source), result, &err);
-  gtk_widget_set_visible (ctx->spinner, FALSE);
-
-  if (!store) {
-    g_warning ("Add-member: failed to load users: %s", err->message);
-    g_error_free (err);
-    return;
-  }
-
-  g_list_store_sort (store, sbv_user_compare_by_name, NULL);
-  guint n = g_list_model_get_n_items (G_LIST_MODEL (store));
-  for (guint i = 0; i < n; i++) {
-    SbvUser   *user = g_list_model_get_item (G_LIST_MODEL (store), i);
-    GtkWidget *row  = gtk_list_box_row_new ();
-    g_object_set_data_full (G_OBJECT (row), "sbv-user",
-                             g_object_ref (user), g_object_unref);
-
-    GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_set_margin_top    (box, 6);
-    gtk_widget_set_margin_bottom (box, 6);
-    gtk_widget_set_margin_start  (box, 12);
-    gtk_widget_set_margin_end    (box, 12);
-
-    const char *display = sbv_user_get_display_name (user);
-    if (!display || !*display) display = sbv_user_get_cn (user);
-    const char *sam = sbv_user_get_sam (user);
-
-    GtkWidget *name_lbl = gtk_label_new (display ? display : sam);
-    gtk_label_set_xalign (GTK_LABEL (name_lbl), 0);
-    gtk_widget_set_hexpand (name_lbl, TRUE);
-    gtk_box_append (GTK_BOX (box), name_lbl);
-
-    if (sam) {
-      GtkWidget *sam_lbl = gtk_label_new (sam);
-      gtk_widget_add_css_class (sam_lbl, "dim-label");
-      gtk_box_append (GTK_BOX (box), sam_lbl);
+  if (add_dialog_load_done (ctx) && store) {
+    guint n = g_list_model_get_n_items (G_LIST_MODEL (store));
+    for (guint i = 0; i < n; i++) {
+      SbvUser    *user    = g_list_model_get_item (G_LIST_MODEL (store), i);
+      const char *display = sbv_user_get_display_name (user);
+      if (!display || !*display) display = sbv_user_get_cn (user);
+      add_dialog_row (ctx, sbv_user_get_dn (user), display, sbv_user_get_sam (user), "User");
+      g_object_unref (user);
     }
-
-    gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
-    gtk_list_box_append (GTK_LIST_BOX (ctx->list_box), row);
-    g_object_unref (user);
   }
-
-  g_object_unref (store);
+  if (err) {
+    g_warning ("Add Member: couldn't load users: %s", err->message);
+    g_error_free (err);
+  }
+  g_clear_object (&store);
+  add_ctx_unref (ctx);
 }
 
-/* Dialog "destroy": free the per-dialog context. */
+/* Contacts loaded: add a row for each, with its mail address. */
+static void
+on_add_dialog_contacts_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  AddMemberCtx *ctx   = user_data;
+  GError       *err   = NULL;
+  GListStore   *store = sbv_contacts_list_finish (SBV_CONNECTION (source), result, &err);
+
+  if (add_dialog_load_done (ctx) && store) {
+    guint n = g_list_model_get_n_items (G_LIST_MODEL (store));
+    for (guint i = 0; i < n; i++) {
+      SbvContact *c       = g_list_model_get_item (G_LIST_MODEL (store), i);
+      const char *display = sbv_contact_get_display_name (c);
+      if (!display || !*display) display = sbv_contact_get_cn (c);
+      add_dialog_row (ctx, sbv_contact_get_dn (c), display, sbv_contact_get_mail (c), "Contact");
+      g_object_unref (c);
+    }
+  }
+  if (err) {
+    g_warning ("Add Member: couldn't load contacts: %s", err->message);
+    g_error_free (err);
+  }
+  g_clear_object (&store);
+  add_ctx_unref (ctx);
+}
+
+/* Groups loaded: add a row for each group other than this one. */
+static void
+on_add_dialog_groups_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  AddMemberCtx *ctx   = user_data;
+  GError       *err   = NULL;
+  GListStore   *store = sbv_groups_list_finish (SBV_CONNECTION (source), result, &err);
+
+  if (add_dialog_load_done (ctx) && store) {
+    guint n = g_list_model_get_n_items (G_LIST_MODEL (store));
+    for (guint i = 0; i < n; i++) {
+      SbvGroup *g = g_list_model_get_item (G_LIST_MODEL (store), i);
+      add_dialog_row (ctx, sbv_group_get_dn (g), sbv_group_get_display_name (g),
+                      sbv_group_get_sam (g), "Group");
+      g_object_unref (g);
+    }
+  }
+  if (err) {
+    g_warning ("Add Member: couldn't load groups: %s", err->message);
+    g_error_free (err);
+  }
+  g_clear_object (&store);
+  add_ctx_unref (ctx);
+}
+
+/* Dialog "destroy": mark the widgets gone and drop the window's ref. */
 static void
 on_add_dialog_destroy (GtkWidget *widget, gpointer user_data)
 {
   (void) widget;
-  add_ctx_free (user_data);
+  AddMemberCtx *ctx = user_data;
+  ctx->alive = FALSE;
+  add_ctx_unref (ctx);
 }
 
+/* Opens the Add Member dialog. It lists users, contacts and other groups
+ * that aren't members yet. */
 static void
 show_add_member_dialog (SbvGroupsPanel *self)
 {
-  if (!self->conn) return;
+  if (!self->conn || !self->selected_group) return;
 
   AddMemberCtx *ctx = g_new0 (AddMemberCtx, 1);
-  ctx->panel = self;
+  ctx->panel    = g_object_ref (self);
+  ctx->refs     = 1;
+  ctx->alive    = TRUE;
+  ctx->group_dn = g_strdup (sbv_group_get_dn (self->selected_group));
+  ctx->skip     = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  g_hash_table_add (ctx->skip, g_utf8_casefold (ctx->group_dn, -1));
+  const char * const *members = sbv_group_get_members (self->selected_group);
+  for (guint i = 0; members && members[i]; i++)
+    g_hash_table_add (ctx->skip, g_utf8_casefold (members[i], -1));
 
   /* Build dialog window */
   GtkWidget *win = gtk_window_new ();
   gtk_window_set_title (GTK_WINDOW (win), "Add Member");
   gtk_window_set_modal (GTK_WINDOW (win), TRUE);
-  gtk_window_set_default_size (GTK_WINDOW (win), 440, 500);
+  gtk_window_set_default_size (GTK_WINDOW (win), 480, 520);
   GtkWidget *top_win = gtk_widget_get_ancestor (GTK_WIDGET (self), GTK_TYPE_WINDOW);
   if (top_win)
     gtk_window_set_transient_for (GTK_WINDOW (win), GTK_WINDOW (top_win));
@@ -592,6 +724,7 @@ show_add_member_dialog (SbvGroupsPanel *self)
   gtk_widget_set_margin_bottom (search, 4);
   gtk_widget_set_margin_start  (search, 8);
   gtk_widget_set_margin_end    (search, 8);
+  gtk_widget_set_tooltip_text (search, "Search users, contacts and groups");
   ctx->search_entry = search;
   g_signal_connect (search, "search-changed",
                     G_CALLBACK (on_add_dialog_search_changed), ctx);
@@ -604,7 +737,7 @@ show_add_member_dialog (SbvGroupsPanel *self)
   gtk_widget_set_halign (ctx->spinner, GTK_ALIGN_CENTER);
   gtk_box_append (GTK_BOX (vbox), ctx->spinner);
 
-  /* User list */
+  /* Candidate list */
   GtkWidget *scroll = gtk_scrolled_window_new ();
   gtk_widget_set_vexpand (scroll, TRUE);
   ctx->list_box = gtk_list_box_new ();
@@ -612,6 +745,8 @@ show_add_member_dialog (SbvGroupsPanel *self)
                                     GTK_SELECTION_SINGLE);
   gtk_list_box_set_filter_func (GTK_LIST_BOX (ctx->list_box),
                                  add_dialog_filter, ctx, NULL);
+  gtk_list_box_set_sort_func (GTK_LIST_BOX (ctx->list_box),
+                              add_dialog_sort, NULL, NULL);
   gtk_widget_add_css_class (ctx->list_box, "boxed-list");
   g_signal_connect_object (ctx->list_box, "row-selected",
                            G_CALLBACK (on_add_dialog_row_selected),
@@ -623,8 +758,11 @@ show_add_member_dialog (SbvGroupsPanel *self)
   g_signal_connect (win, "destroy", G_CALLBACK (on_add_dialog_destroy), ctx);
   gtk_window_present (GTK_WINDOW (win));
 
-  /* Load users async */
-  sbv_users_list_async (self->conn, NULL, on_add_dialog_users_loaded, ctx);
+  ctx->pending = 3;
+  ctx->refs   += 3;
+  sbv_users_list_async    (self->conn, NULL, on_add_dialog_users_loaded,    ctx);
+  sbv_contacts_list_async (self->conn, NULL, on_add_dialog_contacts_loaded, ctx);
+  sbv_groups_list_async   (self->conn, NULL, on_add_dialog_groups_loaded,   ctx);
 }
 
 static void
@@ -1211,6 +1349,95 @@ do_rfc_save (SbvGroupsPanel *self, gint gid)
                                     NULL, on_rfc_save_done, self);
 }
 
+/* ── Mail ───────────────────────────────────────────────────────────────── */
+
+/* Shows a mail save error, or hides the label when `msg` is NULL. */
+static void
+mail_error (SbvGroupsPanel *self, const char *msg)
+{
+  gtk_label_set_text (GTK_LABEL (self->mail_error), msg ? msg : "");
+  gtk_widget_set_visible (self->mail_error, msg != NULL);
+}
+
+/* Mail save completion: reload, or show the DC's reason. */
+static void
+on_mail_save_done (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  SbvGroupsPanel *self = SBV_GROUPS_PANEL (user_data);
+  SbvConnection  *conn = SBV_CONNECTION (source);
+  GError         *err  = NULL;
+
+  gtk_widget_set_sensitive (self->mail_save_btn, TRUE);
+  if (!sbv_groups_set_mail_finish (conn, result, &err)) {
+    mail_error (self, err->message);
+    g_error_free (err);
+  } else {
+    mail_error (self, NULL);
+    sbv_groups_panel_load (self, conn);
+  }
+  g_object_unref (self);
+}
+
+/* "Save Mail Settings": checks the addresses, then saves all three
+ * attributes. The primary SMTP: address, when there is one, has to match
+ * Email, since mail clients and Exchange tools expect them to agree. */
+static void
+on_mail_save_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvGroupsPanel *self = SBV_GROUPS_PANEL (user_data);
+  if (!self->conn || !self->selected_group) return;
+
+  char *mail = g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (self->mail_entry))));
+  char *disp = g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (self->mail_display_entry))));
+
+  GtkTextBuffer *buf = gtk_text_view_get_buffer (GTK_TEXT_VIEW (self->mail_proxy_view));
+  GtkTextIter    a, b;
+  gtk_text_buffer_get_bounds (buf, &a, &b);
+  char  *text    = gtk_text_buffer_get_text (buf, &a, &b, FALSE);
+  char  *why     = NULL;
+  char **proxies = sbv_mail_proxy_parse (text, &why);
+  g_free (text);
+
+  const char *primary = proxies ? sbv_mail_proxy_primary ((const char * const *) proxies) : NULL;
+  if (*mail && !sbv_mail_address_valid (mail)) {
+    mail_error (self, "Enter an email address such as sales@example.com, or leave Email empty.");
+  } else if (!proxies) {
+    mail_error (self, why);
+  } else if (primary && g_ascii_strcasecmp (primary, mail) != 0) {
+    mail_error (self, "The SMTP: address in capitals is the primary address. "
+                      "It has to match Email.");
+  } else {
+    mail_error (self, NULL);
+    gtk_widget_set_sensitive (self->mail_save_btn, FALSE);
+    sbv_groups_set_mail_async (self->conn, self->selected_group, mail, disp,
+                               (const char * const *) proxies, NULL,
+                               on_mail_save_done, g_object_ref (self));
+  }
+  g_free (why);
+  g_strfreev (proxies);
+  g_free (mail);
+  g_free (disp);
+}
+
+/* Builds a row with a right-aligned label and an input widget. */
+static GtkWidget *
+make_input_row (const char *label_text, GtkWidget *input)
+{
+  GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_top    (row, 3);
+  gtk_widget_set_margin_bottom (row, 3);
+  GtkWidget *lbl = gtk_label_new (label_text);
+  gtk_label_set_xalign (GTK_LABEL (lbl), 1.0);
+  gtk_label_set_yalign (GTK_LABEL (lbl), 0.0);
+  gtk_widget_set_size_request (lbl, 90, -1);
+  gtk_widget_add_css_class (lbl, "dim-label");
+  gtk_widget_set_hexpand (input, TRUE);
+  gtk_box_append (GTK_BOX (row), lbl);
+  gtk_box_append (GTK_BOX (row), input);
+  return row;
+}
+
 /* Returns the human-readable name of the well-known built-in group with
  * this RID, or NULL if the RID isn't one we want to warn about. The list
  * is restricted to ID_TYPE_BOTH built-ins whose dual user/group mapping
@@ -1489,6 +1716,65 @@ sbv_groups_panel_init (SbvGroupsPanel *self)
                     make_info_row ("Type",        &self->detail_type));
     gtk_box_append (GTK_BOX (detail_box),
                     make_info_row ("Scope",       &self->detail_scope));
+
+    /* ── Mail ── */
+    gtk_box_append (GTK_BOX (detail_box),
+                    gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
+    {
+      GtkWidget *mail_lbl = gtk_label_new ("Mail");
+      gtk_label_set_xalign (GTK_LABEL (mail_lbl), 0);
+      gtk_widget_add_css_class (mail_lbl, "heading");
+      gtk_box_append (GTK_BOX (detail_box), mail_lbl);
+
+      self->mail_entry = gtk_entry_new ();
+      gtk_entry_set_placeholder_text (GTK_ENTRY (self->mail_entry), "sales@example.com");
+      gtk_box_append (GTK_BOX (detail_box), make_input_row ("Email", self->mail_entry));
+
+      self->mail_display_entry = gtk_entry_new ();
+      gtk_entry_set_placeholder_text (GTK_ENTRY (self->mail_display_entry),
+                                      "Name shown in address books");
+      gtk_box_append (GTK_BOX (detail_box),
+                      make_input_row ("Display Name", self->mail_display_entry));
+
+      self->mail_proxy_view = gtk_text_view_new ();
+      gtk_text_view_set_monospace (GTK_TEXT_VIEW (self->mail_proxy_view), TRUE);
+      gtk_text_view_set_top_margin (GTK_TEXT_VIEW (self->mail_proxy_view), 6);
+      gtk_text_view_set_bottom_margin (GTK_TEXT_VIEW (self->mail_proxy_view), 6);
+      gtk_text_view_set_left_margin (GTK_TEXT_VIEW (self->mail_proxy_view), 6);
+      GtkWidget *frame = gtk_frame_new (NULL);
+      gtk_widget_set_size_request (frame, -1, 72);
+      gtk_frame_set_child (GTK_FRAME (frame), self->mail_proxy_view);
+      gtk_box_append (GTK_BOX (detail_box), make_input_row ("Addresses", frame));
+
+      GtkWidget *hint = gtk_label_new ("One per line. Plain addresses get smtp: added. "
+                                       "SMTP: in capitals marks the primary address, "
+                                       "which must match Email.");
+      gtk_label_set_xalign (GTK_LABEL (hint), 0);
+      gtk_label_set_wrap (GTK_LABEL (hint), TRUE);
+      gtk_widget_add_css_class (hint, "dim-label");
+      gtk_widget_add_css_class (hint, "caption");
+      gtk_widget_set_margin_start (hint, 98);
+      gtk_box_append (GTK_BOX (detail_box), hint);
+
+      GtkWidget *mail_btn_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+      gtk_widget_set_margin_top (mail_btn_box, 4);
+      self->mail_save_btn = gtk_button_new_with_label ("Save Mail Settings");
+      gtk_widget_add_css_class (self->mail_save_btn, "suggested-action");
+      gtk_widget_set_halign (self->mail_save_btn, GTK_ALIGN_START);
+      gtk_widget_set_margin_start (self->mail_save_btn, 98);
+      g_signal_connect (self->mail_save_btn, "clicked",
+                        G_CALLBACK (on_mail_save_clicked), self);
+      gtk_box_append (GTK_BOX (mail_btn_box), self->mail_save_btn);
+
+      self->mail_error = gtk_label_new ("");
+      gtk_label_set_xalign (GTK_LABEL (self->mail_error), 0);
+      gtk_label_set_wrap (GTK_LABEL (self->mail_error), TRUE);
+      gtk_widget_add_css_class (self->mail_error, "error");
+      gtk_widget_set_margin_start (self->mail_error, 98);
+      gtk_widget_set_visible (self->mail_error, FALSE);
+      gtk_box_append (GTK_BOX (mail_btn_box), self->mail_error);
+      gtk_box_append (GTK_BOX (detail_box), mail_btn_box);
+    }
 
     /* ── RFC2307 / POSIX ── */
     gtk_box_append (GTK_BOX (detail_box),

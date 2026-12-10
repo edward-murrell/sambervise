@@ -1,5 +1,6 @@
 #include <glib.h>
 #include "model/sbv-group.h"
+#include "model/sbv-mail.h"
 
 static void
 test_group_properties (void)
@@ -96,6 +97,59 @@ test_well_known_name (void)
   g_assert_null   (sbv_group_well_known_name (-1));
 }
 
+/* Email addresses: one @, a dotted domain, no spaces. */
+static void
+test_mail_address (void)
+{
+  g_assert_true  (sbv_mail_address_valid ("sales@example.com"));
+  g_assert_true  (sbv_mail_address_valid ("a.b+c@mail.example.co.nz"));
+  g_assert_false (sbv_mail_address_valid (""));
+  g_assert_false (sbv_mail_address_valid ("sales"));
+  g_assert_false (sbv_mail_address_valid ("@example.com"));
+  g_assert_false (sbv_mail_address_valid ("sales@example"));
+  g_assert_false (sbv_mail_address_valid ("sales@.com"));
+  g_assert_false (sbv_mail_address_valid ("sales@example.com."));
+  g_assert_false (sbv_mail_address_valid ("a@b@example.com"));
+  g_assert_false (sbv_mail_address_valid ("sa les@example.com"));
+}
+
+/* proxyAddresses: prefixes added, blanks and repeats dropped, one
+ * primary at most, and bad SMTP addresses refused. */
+static void
+test_mail_proxy (void)
+{
+  char  *err = NULL;
+  char **p   = sbv_mail_proxy_parse ("SMTP:sales@example.com\n\n  orders@example.com \n"
+                                     "smtp:SALES@example.com\nX500:/o=Org/cn=sales\n"
+                                     "smtp:orders@example.com", &err);
+  g_assert_null (err);
+  g_assert_cmpuint (g_strv_length (p), ==, 3);
+  g_assert_cmpstr (p[0], ==, "SMTP:sales@example.com");
+  g_assert_cmpstr (p[1], ==, "smtp:orders@example.com");
+  g_assert_cmpstr (p[2], ==, "X500:/o=Org/cn=sales");
+  g_assert_cmpstr (sbv_mail_proxy_primary ((const char * const *) p), ==, "sales@example.com");
+  g_strfreev (p);
+
+  p = sbv_mail_proxy_parse ("  \n", &err);
+  g_assert_null (err);
+  g_assert_nonnull (p);
+  g_assert_null (p[0]);
+  g_assert_null (sbv_mail_proxy_primary ((const char * const *) p));
+  g_strfreev (p);
+
+  const char *bad[] = {
+    "not an address",
+    "smtp:bad@",
+    "SMTP:a@example.com\nSMTP:b@example.com",
+    "sip:",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (bad); i++) {
+    g_assert_null (sbv_mail_proxy_parse (bad[i], &err));
+    g_assert_nonnull (err);
+    g_clear_pointer (&err, g_free);
+  }
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -104,5 +158,7 @@ main (int argc, char *argv[])
   g_test_add_func ("/group/rfc2307",           test_group_rfc2307);
   g_test_add_func ("/group/members_replaced",  test_group_members_replaced);
   g_test_add_func ("/group/well-known-name", test_well_known_name);
+  g_test_add_func ("/groups/mail-address", test_mail_address);
+  g_test_add_func ("/groups/mail-proxy",   test_mail_proxy);
   return g_test_run ();
 }

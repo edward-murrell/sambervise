@@ -13,6 +13,7 @@ struct _SbvDnsPanel {
   GPtrArray     *zones;          /* SbvDnsZone, or NULL */
   char          *zone_dn;        /* selected zone */
   char          *zone_name;
+  gboolean       zone_ad;        /* the selected zone is one AD needs */
   char          *reselect_zone;  /* zone name to select after a reload */
   guint          zones_gen;
   guint          records_gen;
@@ -28,11 +29,13 @@ struct _SbvDnsPanel {
   GtkWidget *zone_title;
   GtkWidget *search_entry;
   GtkWidget *add_btn;
+  GtkWidget *delete_zone_btn;
 };
 
 G_DEFINE_TYPE (SbvDnsPanel, sbv_dns_panel, GTK_TYPE_BOX)
 
 static void load_records (SbvDnsPanel *self);
+static void reload_zones (SbvDnsPanel *self, const char *select);
 
 /* Reply context: the panel plus the generation it was sent for. */
 typedef struct {
@@ -87,6 +90,7 @@ clear_list (GtkWidget *list)
 
 static const guint16 EDIT_TYPES[] = {
   SBV_DNS_TYPE_A, SBV_DNS_TYPE_AAAA, SBV_DNS_TYPE_CNAME, SBV_DNS_TYPE_PTR,
+  SBV_DNS_TYPE_MX, SBV_DNS_TYPE_SRV, SBV_DNS_TYPE_TXT, SBV_DNS_TYPE_NS,
 };
 
 /* State for one Add or Edit dialog. One ref for the window and one per
@@ -102,6 +106,7 @@ typedef struct {
   GtkWidget *name_entry;
   GtkWidget *type_drop;
   GtkWidget *value_entry;
+  GtkWidget *format_label;
   GtkWidget *ttl_spin;
   GtkWidget *error_label;
   GtkWidget *save_btn;
@@ -245,6 +250,7 @@ on_type_changed (GObject *obj, GParamSpec *pspec, gpointer user_data)
       type == SBV_DNS_TYPE_A    ? ctx->panel->sample_a
     : type == SBV_DNS_TYPE_AAAA ? ctx->panel->sample_aaaa : NULL);
   gtk_entry_set_placeholder_text (GTK_ENTRY (ctx->value_entry), hint);
+  gtk_label_set_text (GTK_LABEL (ctx->format_label), sbv_dns_value_format (type));
   g_free (hint);
 }
 
@@ -325,13 +331,23 @@ show_record_dialog (SbvDnsPanel *self, SbvDnsEntry *entry)
   g_free (suffix_text);
   gtk_box_append (GTK_BOX (form), form_row ("Name", name_box));
 
-  const char *type_names[] = { "A", "AAAA", "CNAME", "PTR", NULL };
+  const char *type_names[] = { "A", "AAAA", "CNAME", "PTR", "MX", "SRV", "TXT", "NS", NULL };
   ctx->type_drop = gtk_drop_down_new_from_strings (type_names);
   gtk_box_append (GTK_BOX (form), form_row ("Type", ctx->type_drop));
 
   ctx->value_entry = gtk_entry_new ();
   gtk_entry_set_activates_default (GTK_ENTRY (ctx->value_entry), TRUE);
   gtk_box_append (GTK_BOX (form), form_row ("Value", ctx->value_entry));
+
+  /* Lines up under the value entry: label width plus spacing. */
+  ctx->format_label = gtk_label_new (NULL);
+  gtk_label_set_xalign (GTK_LABEL (ctx->format_label), 0);
+  gtk_label_set_wrap (GTK_LABEL (ctx->format_label), TRUE);
+  gtk_widget_add_css_class (ctx->format_label, "dim-label");
+  gtk_widget_add_css_class (ctx->format_label, "caption");
+  gtk_widget_set_margin_start (ctx->format_label, 98);
+  gtk_widget_set_margin_top (ctx->format_label, -4);
+  gtk_box_append (GTK_BOX (form), ctx->format_label);
 
   ctx->ttl_spin = gtk_spin_button_new_with_range (0, 2147483647, 60);
   gtk_spin_button_set_value (GTK_SPIN_BUTTON (ctx->ttl_spin), SBV_DNS_DEFAULT_TTL);
@@ -455,6 +471,345 @@ on_add_clicked (GtkButton *btn, gpointer user_data)
 {
   (void) btn;
   show_record_dialog (SBV_DNS_PANEL (user_data), NULL);
+}
+
+/* ── New Zone ───────────────────────────────────────────────────────────── */
+
+/* State for the New Zone dialog. One ref for the window and one per call
+ * in flight. `alive` clears when the window goes. */
+typedef struct {
+  SbvDnsPanel *panel;        /* owned ref */
+  GtkWindow   *window;
+  GtkWidget   *name_entry;
+  GtkWidget   *part_drop;
+  GtkWidget   *preview;
+  GtkWidget   *error_label;
+  GtkWidget   *save_btn;
+  GtkWidget   *spinner;
+  char        *name;         /* the zone being created */
+  int          refs;
+  gboolean     alive;
+} ZoneCtx;
+
+/* Drops one reference and frees the context on the last one. */
+static void
+zone_ctx_unref (ZoneCtx *ctx)
+{
+  if (--ctx->refs > 0) return;
+  g_object_unref (ctx->panel);
+  g_free (ctx->name);
+  g_free (ctx);
+}
+
+/* Window "destroy": mark the widgets gone. */
+static void
+on_zone_window_destroy (GtkWidget *w, gpointer user_data)
+{
+  (void) w;
+  ZoneCtx *ctx = user_data;
+  ctx->alive = FALSE;
+  zone_ctx_unref (ctx);
+}
+
+/* Shows the zone name a typed network turns into, or why it can't be
+ * used. */
+static void
+on_zone_name_changed (GtkEditable *editable, gpointer user_data)
+{
+  ZoneCtx *ctx   = user_data;
+  char    *error = NULL;
+  char    *name  = sbv_dns_zone_name_normalise (gtk_editable_get_text (editable), &error);
+  const char *typed = gtk_editable_get_text (editable);
+
+  gtk_widget_set_visible (ctx->error_label, FALSE);
+  if (name && g_ascii_strcasecmp (name, typed) != 0) {
+    char *text = g_strdup_printf ("Creates the zone %s", name);
+    gtk_label_set_text (GTK_LABEL (ctx->preview), text);
+    g_free (text);
+  } else if (!name && strchr (typed, '/')) {
+    gtk_label_set_text (GTK_LABEL (ctx->preview), error);
+  } else {
+    gtk_label_set_text (GTK_LABEL (ctx->preview),
+                        "A name such as example.org, or a network such as "
+                        "192.168.9.0/24 for a reverse zone.");
+  }
+  g_free (name);
+  g_free (error);
+}
+
+/* Create completion: select the new zone, or show the DC's reason. */
+static void
+on_zone_created (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  ZoneCtx *ctx = user_data;
+  GError  *err = NULL;
+
+  if (sbv_dns_zone_change_finish (SBV_CONNECTION (source), result, &err)) {
+    toast (ctx->panel, "Zone created");
+    reload_zones (ctx->panel, ctx->name);
+    if (ctx->alive) gtk_window_destroy (ctx->window);
+  } else if (ctx->alive) {
+    gtk_widget_set_visible (ctx->spinner, FALSE);
+    gtk_widget_set_sensitive (ctx->save_btn, TRUE);
+    gtk_label_set_text (GTK_LABEL (ctx->error_label), err->message);
+    gtk_widget_set_visible (ctx->error_label, TRUE);
+  }
+  g_clear_error (&err);
+  zone_ctx_unref (ctx);
+}
+
+/* Create button: check the name, then create the zone. */
+static void
+on_zone_create (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  ZoneCtx *ctx   = user_data;
+  char    *error = NULL;
+  char    *name  = sbv_dns_zone_name_normalise (
+      gtk_editable_get_text (GTK_EDITABLE (ctx->name_entry)), &error);
+  if (!ctx->panel->conn) {
+    g_free (name);
+    g_free (error);
+    return;
+  }
+  if (!name) {
+    gtk_label_set_text (GTK_LABEL (ctx->error_label), error);
+    gtk_widget_set_visible (ctx->error_label, TRUE);
+    g_free (error);
+    return;
+  }
+
+  g_free (ctx->name);
+  ctx->name = name;
+  gtk_widget_set_visible (ctx->error_label, FALSE);
+  gtk_widget_set_sensitive (ctx->save_btn, FALSE);
+  gtk_widget_set_visible (ctx->spinner, TRUE);
+  ctx->refs++;
+  guint part = gtk_drop_down_get_selected (GTK_DROP_DOWN (ctx->part_drop));
+  sbv_dns_zone_create_async (ctx->panel->conn, name, part == 1 ? "Forest" : "Domain",
+                             NULL, on_zone_created, ctx);
+}
+
+/* "+" beside Zones: opens the New Zone dialog. */
+static void
+on_new_zone_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvDnsPanel *self = SBV_DNS_PANEL (user_data);
+  if (!self->conn) return;
+
+  ZoneCtx *ctx = g_new0 (ZoneCtx, 1);
+  ctx->panel   = g_object_ref (self);
+  ctx->refs    = 1;
+  ctx->alive   = TRUE;
+
+  GtkWidget *win = gtk_window_new ();
+  gtk_window_set_title (GTK_WINDOW (win), "New Zone");
+  gtk_window_set_modal (GTK_WINDOW (win), TRUE);
+  gtk_window_set_default_size (GTK_WINDOW (win), 460, -1);
+  GtkWindow *parent = parent_window (self);
+  if (parent) gtk_window_set_transient_for (GTK_WINDOW (win), parent);
+  ctx->window = GTK_WINDOW (win);
+
+  GtkWidget *vbox   = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  GtkWidget *header = adw_header_bar_new ();
+  adw_header_bar_set_show_end_title_buttons (ADW_HEADER_BAR (header), FALSE);
+  GtkWidget *cancel = gtk_button_new_with_label ("Cancel");
+  g_signal_connect_swapped (cancel, "clicked", G_CALLBACK (gtk_window_destroy), win);
+  adw_header_bar_pack_start (ADW_HEADER_BAR (header), cancel);
+  ctx->save_btn = gtk_button_new_with_label ("Create");
+  gtk_widget_add_css_class (ctx->save_btn, "suggested-action");
+  g_signal_connect (ctx->save_btn, "clicked", G_CALLBACK (on_zone_create), ctx);
+  adw_header_bar_pack_end (ADW_HEADER_BAR (header), ctx->save_btn);
+  ctx->spinner = gtk_spinner_new ();
+  gtk_spinner_start (GTK_SPINNER (ctx->spinner));
+  gtk_widget_set_visible (ctx->spinner, FALSE);
+  adw_header_bar_pack_end (ADW_HEADER_BAR (header), ctx->spinner);
+  gtk_box_append (GTK_BOX (vbox), header);
+
+  GtkWidget *form = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_top    (form, 16);
+  gtk_widget_set_margin_bottom (form, 16);
+  gtk_widget_set_margin_start  (form, 16);
+  gtk_widget_set_margin_end    (form, 16);
+
+  ctx->name_entry = gtk_entry_new ();
+  gtk_entry_set_placeholder_text (GTK_ENTRY (ctx->name_entry), "example.org or 192.168.9.0/24");
+  gtk_entry_set_activates_default (GTK_ENTRY (ctx->name_entry), TRUE);
+  gtk_box_append (GTK_BOX (form), form_row ("Zone", ctx->name_entry));
+
+  ctx->preview = gtk_label_new (NULL);
+  gtk_label_set_xalign (GTK_LABEL (ctx->preview), 0);
+  gtk_label_set_wrap (GTK_LABEL (ctx->preview), TRUE);
+  gtk_widget_add_css_class (ctx->preview, "dim-label");
+  gtk_widget_add_css_class (ctx->preview, "caption");
+  gtk_widget_set_margin_start (ctx->preview, 98);
+  gtk_widget_set_margin_top (ctx->preview, -4);
+  gtk_box_append (GTK_BOX (form), ctx->preview);
+
+  const char *parts[] = { "All DCs in this domain", "All DCs in the forest", NULL };
+  ctx->part_drop = gtk_drop_down_new_from_strings (parts);
+  gtk_box_append (GTK_BOX (form), form_row ("Copied to", ctx->part_drop));
+
+  GtkWidget *note = gtk_label_new ("The zone starts with an SOA and an NS record "
+                                   "naming the DC you are connected to.");
+  gtk_label_set_xalign (GTK_LABEL (note), 0);
+  gtk_label_set_wrap (GTK_LABEL (note), TRUE);
+  gtk_widget_add_css_class (note, "dim-label");
+  gtk_box_append (GTK_BOX (form), note);
+
+  ctx->error_label = gtk_label_new (NULL);
+  gtk_label_set_wrap (GTK_LABEL (ctx->error_label), TRUE);
+  gtk_label_set_xalign (GTK_LABEL (ctx->error_label), 0);
+  gtk_widget_add_css_class (ctx->error_label, "error");
+  gtk_widget_set_visible (ctx->error_label, FALSE);
+  gtk_box_append (GTK_BOX (form), ctx->error_label);
+
+  g_signal_connect (ctx->name_entry, "changed", G_CALLBACK (on_zone_name_changed), ctx);
+  on_zone_name_changed (GTK_EDITABLE (ctx->name_entry), ctx);
+
+  gtk_box_append (GTK_BOX (vbox), form);
+  gtk_window_set_child (GTK_WINDOW (win), vbox);
+  gtk_window_set_default_widget (GTK_WINDOW (win), ctx->save_btn);
+  g_signal_connect (win, "destroy", G_CALLBACK (on_zone_window_destroy), ctx);
+  gtk_window_present (GTK_WINDOW (win));
+  gtk_widget_grab_focus (ctx->name_entry);
+}
+
+/* ── Delete Zone ────────────────────────────────────────────────────────── */
+
+/* Type-to-confirm state for Delete Zone. */
+typedef struct {
+  SbvDnsPanel *panel;        /* owned ref */
+  GtkWindow   *window;
+  GtkWidget   *delete_btn;
+  char        *zone_dn;
+  char        *zone_name;
+} ZoneDelCtx;
+
+/* Frees the Delete Zone context. */
+static void
+zone_del_ctx_free (ZoneDelCtx *ctx)
+{
+  g_object_unref (ctx->panel);
+  g_free (ctx->zone_dn);
+  g_free (ctx->zone_name);
+  g_free (ctx);
+}
+
+/* Enables Delete only when the zone name is typed exactly. */
+static void
+on_zone_del_entry_changed (GtkEditable *editable, gpointer user_data)
+{
+  ZoneDelCtx *ctx = user_data;
+  gtk_widget_set_sensitive (ctx->delete_btn,
+                            g_ascii_strcasecmp (gtk_editable_get_text (editable),
+                                                ctx->zone_name) == 0);
+}
+
+/* Delete completion: reload the zones, or report. */
+static void
+on_zone_deleted (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  SbvDnsPanel *self = SBV_DNS_PANEL (user_data);
+  GError      *err  = NULL;
+
+  if (sbv_dns_zone_change_finish (SBV_CONNECTION (source), result, &err)) {
+    toast (self, "Zone deleted");
+  } else {
+    GtkWidget *dlg = adw_message_dialog_new (parent_window (self),
+                                             "Couldn't delete the zone", err->message);
+    adw_message_dialog_add_response (ADW_MESSAGE_DIALOG (dlg), "close", "_Close");
+    gtk_window_present (GTK_WINDOW (dlg));
+    g_error_free (err);
+  }
+  reload_zones (self, NULL);
+  g_object_unref (self);
+}
+
+/* Confirmed: delete the zone and close the dialog. */
+static void
+on_zone_del_confirmed (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  ZoneDelCtx *ctx = user_data;
+  if (ctx->panel->conn)
+    sbv_dns_zone_delete_async (ctx->panel->conn, ctx->zone_dn, NULL,
+                               on_zone_deleted, g_object_ref (ctx->panel));
+  gtk_window_destroy (ctx->window);
+}
+
+/* "Delete Zone…": asks for the zone name before deleting. */
+static void
+on_delete_zone_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvDnsPanel *self = SBV_DNS_PANEL (user_data);
+  if (!self->conn || !self->zone_dn || self->zone_ad) return;
+
+  ZoneDelCtx *ctx = g_new0 (ZoneDelCtx, 1);
+  ctx->panel     = g_object_ref (self);
+  ctx->zone_dn   = g_strdup (self->zone_dn);
+  ctx->zone_name = g_strdup (self->zone_name);
+
+  GtkWidget *win = gtk_window_new ();
+  gtk_window_set_title (GTK_WINDOW (win), "Delete Zone");
+  gtk_window_set_modal (GTK_WINDOW (win), TRUE);
+  gtk_window_set_default_size (GTK_WINDOW (win), 440, -1);
+  GtkWindow *parent = parent_window (self);
+  if (parent) gtk_window_set_transient_for (GTK_WINDOW (win), parent);
+  ctx->window = GTK_WINDOW (win);
+
+  GtkWidget *vbox   = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  GtkWidget *header = adw_header_bar_new ();
+  adw_header_bar_set_show_end_title_buttons (ADW_HEADER_BAR (header), FALSE);
+  GtkWidget *cancel = gtk_button_new_with_label ("Cancel");
+  g_signal_connect_swapped (cancel, "clicked", G_CALLBACK (gtk_window_destroy), win);
+  adw_header_bar_pack_start (ADW_HEADER_BAR (header), cancel);
+  ctx->delete_btn = gtk_button_new_with_label ("Delete");
+  gtk_widget_add_css_class (ctx->delete_btn, "destructive-action");
+  gtk_widget_set_sensitive (ctx->delete_btn, FALSE);
+  g_signal_connect (ctx->delete_btn, "clicked", G_CALLBACK (on_zone_del_confirmed), ctx);
+  adw_header_bar_pack_end (ADW_HEADER_BAR (header), ctx->delete_btn);
+  gtk_box_append (GTK_BOX (vbox), header);
+
+  GtkWidget *body = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
+  gtk_widget_set_margin_top    (body, 16);
+  gtk_widget_set_margin_bottom (body, 16);
+  gtk_widget_set_margin_start  (body, 20);
+  gtk_widget_set_margin_end    (body, 20);
+
+  char *esc  = g_markup_escape_text (self->zone_name, -1);
+  char *text = g_strdup_printf ("Delete the zone <b>%s</b> and every record in it? "
+                                "This can't be undone.", esc);
+  GtkWidget *warn = gtk_label_new (NULL);
+  gtk_label_set_markup (GTK_LABEL (warn), text);
+  gtk_label_set_xalign (GTK_LABEL (warn), 0);
+  gtk_label_set_wrap (GTK_LABEL (warn), TRUE);
+  gtk_box_append (GTK_BOX (body), warn);
+  g_free (text);
+
+  text = g_strdup_printf ("Type the zone name (<tt>%s</tt>) to confirm:", esc);
+  GtkWidget *prompt = gtk_label_new (NULL);
+  gtk_label_set_markup (GTK_LABEL (prompt), text);
+  gtk_label_set_xalign (GTK_LABEL (prompt), 0);
+  gtk_label_set_wrap (GTK_LABEL (prompt), TRUE);
+  gtk_widget_add_css_class (prompt, "dim-label");
+  gtk_widget_set_margin_top (prompt, 4);
+  gtk_box_append (GTK_BOX (body), prompt);
+  g_free (text);
+  g_free (esc);
+
+  GtkWidget *entry = gtk_entry_new ();
+  gtk_widget_add_css_class (entry, "monospace");
+  g_signal_connect (entry, "changed", G_CALLBACK (on_zone_del_entry_changed), ctx);
+  gtk_box_append (GTK_BOX (body), entry);
+
+  gtk_box_append (GTK_BOX (vbox), body);
+  gtk_window_set_child (GTK_WINDOW (win), vbox);
+  g_signal_connect_swapped (win, "destroy", G_CALLBACK (zone_del_ctx_free), ctx);
+  gtk_window_present (GTK_WINDOW (win));
+  gtk_widget_grab_focus (entry);
 }
 
 /* ── Records list ───────────────────────────────────────────────────────── */
@@ -630,8 +985,11 @@ on_zone_selected (GtkListBox *lb, GtkListBoxRow *row, gpointer user_data)
   g_clear_pointer (&self->sample_aaaa, g_free);
   self->zone_name = zone ? g_strdup (zone->name) : NULL;
 
+  self->zone_ad   = zone && zone->ad_zone;
+
   gtk_label_set_text (GTK_LABEL (self->zone_title), zone ? zone->name : "");
   gtk_widget_set_sensitive (self->add_btn, zone != NULL);
+  gtk_widget_set_visible (self->delete_zone_btn, zone && !zone->ad_zone);
   load_records (self);
 }
 
@@ -710,10 +1068,18 @@ build_zones (SbvDnsPanel *self)
   gtk_widget_set_margin_start  (box, 12);
   gtk_widget_set_margin_end    (box, 6);
 
-  GtkWidget *title = gtk_label_new ("Zones");
+  GtkWidget *title_bar = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget *title     = gtk_label_new ("Zones");
   gtk_label_set_xalign (GTK_LABEL (title), 0);
+  gtk_widget_set_hexpand (title, TRUE);
   gtk_widget_add_css_class (title, "heading");
-  gtk_box_append (GTK_BOX (box), title);
+  gtk_box_append (GTK_BOX (title_bar), title);
+  GtkWidget *new_zone = gtk_button_new_from_icon_name ("list-add-symbolic");
+  gtk_widget_add_css_class (new_zone, "flat");
+  gtk_widget_set_tooltip_text (new_zone, "New Zone…");
+  g_signal_connect (new_zone, "clicked", G_CALLBACK (on_new_zone_clicked), self);
+  gtk_box_append (GTK_BOX (title_bar), new_zone);
+  gtk_box_append (GTK_BOX (box), title_bar);
 
   self->zone_status = gtk_label_new (NULL);
   gtk_label_set_wrap (GTK_LABEL (self->zone_status), TRUE);
@@ -764,6 +1130,12 @@ build_records (SbvDnsPanel *self)
   gtk_widget_set_sensitive (self->add_btn, FALSE);
   g_signal_connect (self->add_btn, "clicked", G_CALLBACK (on_add_clicked), self);
   gtk_box_append (GTK_BOX (bar), self->add_btn);
+
+  self->delete_zone_btn = gtk_button_new_from_icon_name ("user-trash-symbolic");
+  gtk_widget_set_tooltip_text (self->delete_zone_btn, "Delete Zone…");
+  gtk_widget_set_visible (self->delete_zone_btn, FALSE);
+  g_signal_connect (self->delete_zone_btn, "clicked", G_CALLBACK (on_delete_zone_clicked), self);
+  gtk_box_append (GTK_BOX (bar), self->delete_zone_btn);
   gtk_box_append (GTK_BOX (box), bar);
 
   self->records_stack = gtk_stack_new ();
@@ -813,6 +1185,29 @@ sbv_dns_panel_new (void)
   return g_object_new (SBV_TYPE_DNS_PANEL, NULL);
 }
 
+/* Reloads the zone list, then selects the zone called `select`, or the
+ * first zone when that is NULL or gone. */
+static void
+reload_zones (SbvDnsPanel *self, const char *select)
+{
+  char *keep = g_strdup (select);
+  g_free (self->reselect_zone);
+  self->reselect_zone = keep;
+
+  self->zones_gen++;
+  self->records_gen++;
+  clear_list (self->zone_list);   /* clears the selection, which clears zone_dn */
+  clear_list (self->records_list);
+  g_clear_pointer (&self->zones, g_ptr_array_unref);
+  gtk_stack_set_visible_child_name (GTK_STACK (self->records_stack), "none");
+  if (!self->conn) return;
+
+  gtk_label_set_text (GTK_LABEL (self->zone_status), "Loading…");
+  gtk_widget_set_visible (self->zone_status, TRUE);
+  sbv_dns_zones_list_async (self->conn, NULL, on_zones_loaded,
+                            reply_ctx_new (self, self->zones_gen));
+}
+
 void
 sbv_dns_panel_load (SbvDnsPanel *self, SbvConnection *conn)
 {
@@ -821,21 +1216,9 @@ sbv_dns_panel_load (SbvDnsPanel *self, SbvConnection *conn)
   g_set_object (&self->conn, conn);
 
   /* Keep the zone across a refresh of the same connection. */
-  g_free (self->reselect_zone);
-  self->reselect_zone = same_conn ? g_strdup (self->zone_name) : NULL;
-
-  self->zones_gen++;
-  self->records_gen++;
-  clear_list (self->zone_list);   /* clears the selection, which clears zone_dn */
-  clear_list (self->records_list);
-  g_clear_pointer (&self->zones, g_ptr_array_unref);
-  gtk_stack_set_visible_child_name (GTK_STACK (self->records_stack), "none");
-  if (!conn) return;
-
-  gtk_label_set_text (GTK_LABEL (self->zone_status), "Loading…");
-  gtk_widget_set_visible (self->zone_status, TRUE);
-  sbv_dns_zones_list_async (conn, NULL, on_zones_loaded,
-                            reply_ctx_new (self, self->zones_gen));
+  char *keep = same_conn ? g_strdup (self->zone_name) : NULL;
+  reload_zones (self, keep);
+  g_free (keep);
 }
 
 /* ── GObject ────────────────────────────────────────────────────────────── */

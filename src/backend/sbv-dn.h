@@ -54,4 +54,9 @@ char     *sbv_dn_domain_name      (const char *dn);
 char    **sbv_dn_path_components  (const char *dn,
                                    const char *base);
 
+/* Escapes `value` for use inside an LDAP search filter (RFC 4515): "*",
+ * "(", ")", "\\" and NUL become \2a, \28, \29, \5c and \00. Caller
+ * frees. */
+char     *sbv_ldap_filter_escape  (const char *value);
+
 G_END_DECLS

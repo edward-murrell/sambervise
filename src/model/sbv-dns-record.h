@@ -49,13 +49,16 @@ SbvDnsRecord *sbv_dns_record_parse (const guint8 *data, gsize len);
  * Caller frees. */
 char         *sbv_dns_type_name    (guint16 type);
 
-/* TRUE for the types Sambervise can add and edit: A, AAAA, CNAME and
- * PTR. */
+/* TRUE for the types Sambervise can add and edit: A, AAAA, CNAME, PTR,
+ * NS, MX, SRV and TXT. SOA is read-only. */
 gboolean      sbv_dns_type_editable (guint16 type);
 
-/* Builds a dnsRecord value for an editable type. `value` is an address
- * for A and AAAA, or a host name for CNAME and PTR. Returns NULL and
- * sets `error` when the value isn't valid for the type. */
+/* Builds a dnsRecord value for an editable type. `value` takes the same
+ * form the record shows in the list: an address for A and AAAA, a host
+ * name for CNAME, PTR and NS, "<preference> <host>" for MX,
+ * "<priority> <weight> <port> <host>" for SRV, and for TXT either plain
+ * text or "quoted" "strings". Returns NULL and sets `error` when the
+ * value isn't valid for the type. */
 GBytes       *sbv_dns_record_build (guint16      type,
                                     const char  *value,
                                     guint32      ttl,
@@ -66,8 +69,12 @@ GBytes       *sbv_dns_record_build (guint16      type,
  * `sample` address from the zone, it keeps that network: "192.168.1.5"
  * gives "192.168.1.x", and "fd12:3456:789a:1::5" gives
  * "fd12:3456:789a:1::x". Without one it gives "192.168.1.10" or
- * "fd00::10". Other types give "host.example.com". Caller frees. */
+ * "fd00::10". Other types give an example value. Caller frees. */
 char         *sbv_dns_value_hint   (guint16 type, const char *sample);
+
+/* Returns one line saying what the value of `type` holds, for the
+ * dialog. Static string. */
+const char   *sbv_dns_value_format (guint16 type);
 
 /* Reads the serial from an SOA dnsRecord value. Returns FALSE when it
  * isn't a well-formed SOA record. */
@@ -81,5 +88,25 @@ GBytes       *sbv_dns_soa_with_serial (GBytes *raw, guint32 serial);
  * separated labels of 1 to 63 bytes, 255 bytes in all. A trailing dot is
  * allowed. "@" is allowed only when `allow_at` is TRUE. */
 gboolean      sbv_dns_name_valid   (const char *name, gboolean allow_at);
+
+/* Builds an SOA dnsRecord value for a new zone. `mname` is the primary
+ * name server and `rname` the contact mailbox in DNS form, such as
+ * hostmaster.example.com. */
+GBytes       *sbv_dns_soa_build    (const char *mname,
+                                    const char *rname,
+                                    guint32     serial,
+                                    guint32     refresh,
+                                    guint32     retry,
+                                    guint32     expire,
+                                    guint32     minimum,
+                                    guint32     ttl);
+
+/* Turns what the user typed for a new zone into its name, in lower case
+ * with no trailing dot. A network such as 192.168.9.0/24 or
+ * 2001:db8::/48 becomes its reverse zone, 9.168.192.in-addr.arpa or
+ * 8.b.d.0.1.0.0.2.ip6.arpa. Returns NULL with `*error` set to a message
+ * for the user when it isn't valid. Caller frees. */
+char         *sbv_dns_zone_name_normalise (const char  *text,
+                                           char       **error);
 
 G_END_DECLS

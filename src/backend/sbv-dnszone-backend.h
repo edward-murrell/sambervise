@@ -16,6 +16,7 @@ typedef struct {
   char *name;        /* e.g. "example.com" */
   char *dn;
   char *partition;   /* "Domain", "Forest" or "Legacy" */
+  gboolean ad_zone;  /* the AD domain's zone or _msdcs.<forest>; never deleted */
 } SbvDnsZone;
 
 void sbv_dns_zone_free (SbvDnsZone *zone);
@@ -36,6 +37,31 @@ void       sbv_dns_zones_list_async   (SbvConnection       *conn,
                                        GAsyncReadyCallback  callback,
                                        gpointer             user_data);
 GPtrArray *sbv_dns_zones_list_finish  (SbvConnection  *conn,
+                                       GAsyncResult   *result,
+                                       GError        **error);
+
+/* Creates a primary zone called `name` in the "Domain" or "Forest"
+ * partition, readable by every DC in it. `name` must have passed
+ * sbv_dns_zone_name_normalise. The zone gets an SOA and an NS record
+ * naming the DC Sambervise is connected to, as samba-tool's zonecreate
+ * does. Refuses a name that is already a zone. */
+void       sbv_dns_zone_create_async  (SbvConnection       *conn,
+                                       const char          *name,
+                                       const char          *partition,
+                                       GCancellable        *cancellable,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+
+/* Deletes the zone at `zone_dn` and every record in it. Refuses the AD
+ * domain's own zones. */
+void       sbv_dns_zone_delete_async  (SbvConnection       *conn,
+                                       const char          *zone_dn,
+                                       GCancellable        *cancellable,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+
+/* Finish call for zone create and delete. */
+gboolean   sbv_dns_zone_change_finish (SbvConnection  *conn,
                                        GAsyncResult   *result,
                                        GError        **error);
 
@@ -78,7 +104,8 @@ void       sbv_dns_record_update_async (SbvConnection       *conn,
                                         gpointer             user_data);
 
 /* Deletes `old` from the name at `node_dn`. The name goes too when it
- * has no records left, unless it is the zone itself. */
+ * has no records left, unless it is the zone itself. Refuses to delete
+ * the zone's last NS record. */
 void       sbv_dns_record_delete_async (SbvConnection       *conn,
                                         const char          *zone_dn,
                                         const char          *node_dn,

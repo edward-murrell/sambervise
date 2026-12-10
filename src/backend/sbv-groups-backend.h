@@ -15,7 +15,7 @@ GListStore *sbv_groups_list_finish (SbvConnection *conn,
                                     GAsyncResult  *result,
                                     GError       **error);
 
-/* Add a user DN to a group. */
+/* Add a member DN (user, contact, computer or group) to a group. */
 void     sbv_groups_add_member_async  (SbvConnection       *conn,
                                         SbvGroup            *group,
                                         const char          *member_dn,
@@ -26,7 +26,7 @@ gboolean sbv_groups_add_member_finish (SbvConnection *conn,
                                         GAsyncResult  *result,
                                         GError       **error);
 
-/* Remove a user DN from a group. */
+/* Remove a member DN from a group. */
 void     sbv_groups_remove_member_async  (SbvConnection       *conn,
                                            SbvGroup            *group,
                                            const char          *member_dn,
@@ -83,5 +83,22 @@ void     sbv_groups_set_unix_attrs_async  (SbvConnection       *conn,
 gboolean sbv_groups_set_unix_attrs_finish (SbvConnection *conn,
                                             GAsyncResult  *result,
                                             GError       **error);
+
+/* Sets the group's mail attributes: mail, displayName and
+ * proxyAddresses. Each replaces what is there. NULL or empty clears
+ * mail and displayName, and a NULL or empty vector clears
+ * proxyAddresses. Refuses, before changing anything, when another
+ * object already has the mail address or one of the SMTP addresses. */
+void     sbv_groups_set_mail_async  (SbvConnection       *conn,
+                                     SbvGroup            *group,
+                                     const char          *mail,
+                                     const char          *display_name,
+                                     const char * const  *proxies,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data);
+gboolean sbv_groups_set_mail_finish (SbvConnection *conn,
+                                     GAsyncResult  *result,
+                                     GError       **error);
 
 G_END_DECLS

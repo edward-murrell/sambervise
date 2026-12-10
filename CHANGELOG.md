@@ -5,6 +5,44 @@ All notable changes to Sambervise are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Add, edit and delete MX, SRV, TXT and NS records on the DNS page. The
+  value takes the same form the list shows, such as
+  `10 mail.example.com` for MX, and the dialog says what each type
+  needs. TXT takes plain text or several `"quoted" "strings"`.
+- Create DNS zones with the + button beside Zones. Type a name such as
+  `example.org`, or a network such as `192.168.9.0/24` to get its
+  reverse zone. Choose whether the zone goes to all DCs in the domain
+  or in the forest. New zones start with an SOA and an NS record for
+  the DC you are connected to, as `samba-tool dns zonecreate` does.
+- Delete a zone and all its records, after typing its name to confirm.
+  The domain's own zone and `_msdcs` can't be deleted.
+- A Mail section on groups, for distribution lists and mail-enabled
+  security groups. Set the email address, the display name for address
+  books, and other addresses such as aliases. A plain address in the
+  list gets `smtp:` added. `SMTP:` in capitals marks the primary
+  address, which has to match the email address.
+- Saving a group's mail settings checks that no other user, contact or
+  group already has one of its addresses.
+- The Add Member dialog on groups lists contacts and other groups as
+  well as users, with a column saying which each is. Members already in
+  the group are left out.
+- A Replication page in the sidebar. It shows the replication partners
+  of the DC you are connected to, for each partition: when each link
+  last worked, and the error and count of failures in a row when it
+  doesn't. A summary at the top says whether every link is working.
+  This covers what `samba-tool drs showrepl` shows. Forcing replication
+  still needs `samba-tool drs replicate`.
+
+### Changed
+- Sambervise won't delete a zone's last NS record.
+
+### Fixed
+- Closing a group's Add Member dialog before its list had loaded could
+  crash Sambervise.
+
 ## [0.14.0] - 2026-11-27
 
 ### Added
