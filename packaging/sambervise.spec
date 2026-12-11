@@ -55,6 +55,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/au.com.codefoundation
 %{_docdir}/%{name}/CHANGELOG.md
 
 %changelog
+* Fri Dec 11 2026 Edward Murrell <edward@murrell.co.nz> - 0.17.0-1
+- Add a Deleted Objects page that restores deleted objects.
+- DNS: make a record dynamic or static. Edits keep it as it was.
+- Raise ADUC's next UID or GID when a UID or GID is saved.
+- Fix the container picker freeing its caller's data too early.
+
 * Fri Dec 11 2026 Edward Murrell <edward@murrell.co.nz> - 0.16.0-1
 - Change the primary group, and copy it with Copy User.
 - Add Inactive, Old password and No DNS filters to Users and Computers.

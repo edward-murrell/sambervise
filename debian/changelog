@@ -1,3 +1,12 @@
+sambervise (0.17.0) unstable; urgency=medium
+
+  * Add a Deleted Objects page that restores deleted objects.
+  * DNS: make a record dynamic or static. Edits keep it as it was.
+  * Raise ADUC's next UID or GID when a UID or GID is saved.
+  * Fix the container picker freeing its caller's data too early.
+
+ -- Edward Murrell <edward@murrell.co.nz>  Fri, 11 Dec 2026 14:26:50 +1100
+
 sambervise (0.16.0) unstable; urgency=medium
 
   * Change the primary group, and copy it with Copy User.
