@@ -111,6 +111,7 @@ typedef struct {
   GtkWidget *format_label;
   GtkWidget *ttl_spin;
   GtkWidget *ptr_check;      /* add only: also add the PTR record */
+  GtkWidget *dynamic_check;  /* edit only: the record can be scavenged */
   GtkWidget *error_label;
   GtkWidget *save_btn;
   GtkWidget *spinner;
@@ -322,8 +323,11 @@ on_record_save (GtkButton *btn, gpointer user_data)
   ctx->refs++;
 
   if (ctx->old) {
+    gboolean was = ctx->old->timestamp != 0;
+    gboolean now = gtk_check_button_get_active (GTK_CHECK_BUTTON (ctx->dynamic_check));
     sbv_dns_record_update_async (conn, ctx->zone_dn, ctx->node_dn, ctx->old,
-                                 value, ttl, NULL, on_record_saved, ctx);
+                                 value, ttl, was == now ? -1 : now,
+                                 NULL, on_record_saved, ctx);
     return;
   }
 
@@ -498,6 +502,17 @@ show_record_dialog (SbvDnsPanel *self, SbvDnsEntry *entry)
   gtk_box_append (GTK_BOX (ttl_box), secs);
   gtk_box_append (GTK_BOX (form), form_row ("TTL", ttl_box));
 
+  if (entry) {
+    ctx->dynamic_check = gtk_check_button_new_with_label (
+        "Dynamic: can be scavenged when the zone ages records");
+    gtk_widget_set_margin_start (ctx->dynamic_check, 94);
+    gtk_check_button_set_active (GTK_CHECK_BUTTON (ctx->dynamic_check),
+                                 entry->record->timestamp != 0);
+    gtk_widget_set_tooltip_text (ctx->dynamic_check,
+        "Clients that register themselves make dynamic records. Untick to keep "
+        "the record for good. Ticking stamps it with the current time.");
+    gtk_box_append (GTK_BOX (form), ctx->dynamic_check);
+  }
   if (!entry) {
     ctx->ptr_check = gtk_check_button_new_with_label ("Also add the PTR record");
     gtk_widget_set_margin_start (ctx->ptr_check, 94);

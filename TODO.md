@@ -136,8 +136,8 @@ Bug fixes ship as a patch bump.
 - Done: a PTR alongside a new A or AAAA record, zone aging settings
   (dNSProperty 0x10, 0x20 and 0x40), SOA editing, and a marker on
   dynamic records.
-- Open: make a dynamic record static, or the reverse. Samba runs
-  scavenging only with "dns zone scavenging = yes".
+- Done: the Edit dialog's Dynamic box makes a record dynamic or static.
+  Samba runs scavenging only with "dns zone scavenging = yes".
 
 ## Phase 4: Domain-level policy and structure
 
@@ -186,11 +186,18 @@ Bug fixes ship as a patch bump.
   SDDL or binary parsing, and an ACL editor.
 - First cut: read-only effective-permissions view.
 
-### R18. Recycle Bin support  *(open)*
-- Restore objects from the Deleted Objects container with the
-  show-deleted control.
-- Check support in target Samba versions first.
-- Settles the "move to recycle bin" open question below.
+### R18. Recycle Bin support  *(done after 0.16.0)*
+- Done: Deleted Objects page (`backend/sbv-deleted-backend.c`,
+  `ui/sbv-deleted-panel.c`). Lists `CN=Deleted Objects,<base>` with the
+  show-deleted control and restores by removing `isDeleted` and
+  replacing `distinguishedName`, to the old container or a chosen one.
+- Samba 4.22 restores with the Recycle Bin off, but the object keeps
+  only its name, SID, GUID and account flags. Restored users and
+  computers are disabled, since they have no password.
+- Samba refuses `enableOptionalFeature` over LDAP, even for
+  Administrator ("Insufficient rights"). So Sambervise only reports
+  whether the Recycle Bin is on, from `msDS-EnabledFeature`.
+- Settles the open question below: deletes stay plain deletes.
 
 ## Skip or defer
 
@@ -487,5 +494,6 @@ Bug fixes ship as a patch bump.
 - ~~Krb default-ticket indication in profiles list.~~ *(Done: the KRB tag
   warns when the default cache has no valid TGT for the profile's realm.
   `backend/sbv-krb.c`.)*
-- Should delete operations also offer a "move to recycle bin" path on AD DCs
-  that have the AD Recycle Bin feature enabled? Decide as part of R18.
+- ~~Should delete operations also offer a "move to recycle bin" path?~~
+  No. A delete already goes to Deleted Objects, and the Deleted Objects
+  page restores it. The Recycle Bin only changes how much is kept.

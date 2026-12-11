@@ -806,6 +806,7 @@ typedef struct {
   char       *value;
   guint32     ttl;
   GBytes     *old_raw;   /* update and delete */
+  gint        dynamic;   /* update only: -1 keep, 0 static, 1 dynamic */
 } ChangeData;
 
 /* Frees a change payload. */
@@ -1007,6 +1008,23 @@ change_thread (GTask *task, gpointer source, gpointer task_data,
   GBytes *value = NULL;
   if (d->kind != CHANGE_DELETE)
     value = sbv_dns_record_build (d->type, d->value, d->ttl, next, &err);
+  if (value && d->kind == CHANGE_UPDATE) {
+    /* Keep the old timestamp unless asked to change between dynamic and
+     * static. A newly dynamic record is stamped with the current time. */
+    gsize         olen  = 0;
+    const guint8 *od    = g_bytes_get_data (d->old_raw, &olen);
+    SbvDnsRecord *old   = sbv_dns_record_parse (od, olen);
+    guint32       was   = old ? old->timestamp : 0;
+    guint32       stamp = d->dynamic < 0 ? was
+                        : d->dynamic == 0 ? 0
+                        : was ? was : sbv_dns_timestamp_now ();
+    if (stamp) {
+      GBytes *stamped = sbv_dns_record_with_stamp (value, next, stamp);
+      g_bytes_unref (value);
+      value = stamped;
+    }
+    sbv_dns_record_free (old);
+  }
 
   if (!err) {
     switch (d->kind) {
@@ -1063,7 +1081,7 @@ sbv_dns_record_add_async (SbvConnection *conn, const char *zone_dn,
 void
 sbv_dns_record_update_async (SbvConnection *conn, const char *zone_dn,
                              const char *node_dn, SbvDnsRecord *old,
-                             const char *value, guint32 ttl,
+                             const char *value, guint32 ttl, gint dynamic,
                              GCancellable *cancellable,
                              GAsyncReadyCallback callback, gpointer user_data)
 {
@@ -1075,6 +1093,7 @@ sbv_dns_record_update_async (SbvConnection *conn, const char *zone_dn,
   d->value   = g_strdup (value);
   d->ttl     = ttl;
   d->old_raw = g_bytes_ref (old->raw);
+  d->dynamic = dynamic;
   start_change (conn, d, cancellable, callback, user_data);
 }
 

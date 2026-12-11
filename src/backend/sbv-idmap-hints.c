@@ -59,6 +59,40 @@ read_sfu30 (LDAP *ld, const char *base_dn, int timeout_s, SbvIdmapHints *hints)
   return found;
 }
 
+void
+sbv_idmap_hints_raise_next_locked (LDAP *ld, const char *base_dn,
+                                   const char *attr, gint64 used)
+{
+  if (!ld || !base_dn || !*base_dn || used < 0 || used >= G_MAXUINT32) return;
+
+  char *yp_dn  = g_strdup_printf (
+    "CN=ypservers,CN=ypServ30,CN=RpcServices,CN=System,%s", base_dn);
+  char *filter = g_strdup_printf ("(%s<=%" G_GINT64_FORMAT ")", attr, used);
+  char          *attrs[] = { (char *) attr, NULL };
+  LDAPMessage   *result  = NULL;
+  struct timeval tv      = { 10, 0 };
+  int rc = ldap_search_ext_s (ld, yp_dn, LDAP_SCOPE_SUBTREE, filter, attrs, 0,
+                              NULL, NULL, &tv, LDAP_NO_LIMIT, &result);
+  g_free (filter);
+  g_free (yp_dn);
+
+  if (rc == LDAP_SUCCESS && result) {
+    char  next[32];
+    char *vals[] = { next, NULL };
+    g_snprintf (next, sizeof next, "%" G_GINT64_FORMAT, used + 1);
+    LDAPMod  mod    = { LDAP_MOD_REPLACE, (char *) attr, { .modv_strvals = vals } };
+    LDAPMod *mods[] = { &mod, NULL };
+    for (LDAPMessage *e = ldap_first_entry (ld, result); e; e = ldap_next_entry (ld, e)) {
+      char *dn = ldap_get_dn (ld, e);
+      int   mrc = ldap_modify_ext_s (ld, dn, mods, NULL, NULL);
+      if (mrc != LDAP_SUCCESS)
+        g_warning ("Couldn't raise %s on %s: %s", attr, dn, ldap_err2string (mrc));
+      ldap_memfree (dn);
+    }
+  }
+  if (result) ldap_msgfree (result);
+}
+
 /* Reads and parses hostadmin's record, and applies its range where the
  * profile set none. */
 static void

@@ -76,6 +76,15 @@ char         *sbv_dns_value_hint   (guint16 type, const char *sample);
  * dialog. Static string. */
 const char   *sbv_dns_value_format (guint16 type);
 
+/* Returns a copy of a dnsRecord value with the header's serial and
+ * timestamp replaced. A timestamp of 0 makes the record static. Others
+ * are hours since 1601 and make it dynamic. NULL when `raw` is too short
+ * to be a record. */
+GBytes       *sbv_dns_record_with_stamp (GBytes *raw, guint32 serial, guint32 timestamp);
+
+/* The current time as a dnsRecord timestamp: hours since 1601. */
+guint32       sbv_dns_timestamp_now (void);
+
 /* Reads the serial from an SOA dnsRecord value. Returns FALSE when it
  * isn't a well-formed SOA record. */
 gboolean      sbv_dns_soa_serial   (GBytes *raw, guint32 *serial);

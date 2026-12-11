@@ -5,6 +5,26 @@ All notable changes to Sambervise are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- A Deleted Objects page lists the domain's deleted users, computers,
+  groups, contacts and OUs, newest first. Restore puts one back in its
+  old container, and Restore Elsewhere picks another. The page says
+  whether the Recycle Bin is on. With it off, Samba keeps only an
+  object's name, SID and account flags, so a restored user or computer
+  comes back disabled and needs a password and its groups again.
+- Saving a user's UID or a group's GID raises the domain's ADUC next-UID
+  or next-GID value past it, as ADUC's UNIX Attributes tab does. The
+  value only goes up, and only where the domain already has one.
+- DNS Edit Record has a Dynamic box. Untick it to keep a record for
+  good. Tick it to let the zone's aging scavenge it.
+
+### Fixed
+- Editing a dynamic DNS record made it static. It now stays dynamic.
+- The container picker freed its caller's data before handing back the
+  chosen container. Only the new Restore Elsewhere hit this.
+
 ## [0.16.0] - 2026-12-11
 
 ### Added

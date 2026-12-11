@@ -4,6 +4,7 @@
 #include "../model/sbv-search.h"
 #include "../sbv-error.h"
 #include "sbv-dn.h"
+#include "sbv-idmap-hints.h"
 
 #include <ldap.h>
 #include <lber.h>
@@ -910,6 +911,9 @@ set_unix_attrs_thread (GTask *task, gpointer source, gpointer task_data,
   modp[i] = NULL;
 
   int rc = ldap_modify_ext_s (ld, d->dn, modp, NULL, NULL);
+  if (rc == LDAP_SUCCESS && d->uid_number >= 0)
+    sbv_idmap_hints_raise_next_locked (ld, sbv_connection_get_base_dn (conn),
+                                       "msSFU30MaxUidNumber", d->uid_number);
   sbv_connection_release_ldap (conn);
 
   if (rc != LDAP_SUCCESS)

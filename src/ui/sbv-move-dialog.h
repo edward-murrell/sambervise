@@ -33,6 +33,19 @@ void sbv_move_dialog_pick (GtkWindow       *parent,
                            SbvMoveCallback  callback,
                            gpointer         user_data);
 
+/* Shows the dialog in choose mode: "Choose a container for <label>" with
+ * a Select button, starting on `preselect` (may be NULL). When the user
+ * picks a container the dialog closes and `callback` runs with its DN.
+ * `user_data_free`, if set, frees `user_data` when the dialog goes,
+ * whether or not a container was picked. */
+void sbv_move_dialog_choose (GtkWindow       *parent,
+                             SbvConnection   *conn,
+                             const char      *label,
+                             const char      *preselect,
+                             SbvMoveCallback  callback,
+                             gpointer         user_data,
+                             GDestroyNotify   user_data_free);
+
 /* Wraps `entry` in a row with a "Browse…" button. The button opens the
  * same dialog in choose mode, starting on the entry's current DN, and
  * writes the chosen container's DN into the entry. `label` names the new

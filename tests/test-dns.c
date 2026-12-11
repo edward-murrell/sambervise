@@ -402,6 +402,41 @@ test_soa_replace (void)
   g_bytes_unref (old);
 }
 
+/* Stamping sets the serial and timestamp and leaves the data alone. */
+static void
+test_with_stamp (void)
+{
+  GError *err = NULL;
+  GBytes *raw = sbv_dns_record_build (SBV_DNS_TYPE_A, "10.1.2.3", 900, 5, &err);
+  g_assert_no_error (err);
+  guint32 now = sbv_dns_timestamp_now ();
+  /* 2026 is about 3.75 million hours after 1601. */
+  g_assert_cmpuint (now, >, 3700000);
+  g_assert_cmpuint (now, <, 3900000);
+
+  GBytes *dyn = sbv_dns_record_with_stamp (raw, 6, now);
+  gsize len = 0;
+  const guint8 *d = g_bytes_get_data (dyn, &len);
+  SbvDnsRecord *r = sbv_dns_record_parse (d, len);
+  g_assert_nonnull (r);
+  g_assert_cmpuint (r->timestamp, ==, now);
+  g_assert_cmpuint (r->serial, ==, 6);
+  g_assert_cmpstr (r->value, ==, "10.1.2.3");
+  g_assert_cmpuint (r->ttl, ==, 900);
+  sbv_dns_record_free (r);
+
+  GBytes *stat = sbv_dns_record_with_stamp (dyn, 7, 0);
+  d = g_bytes_get_data (stat, &len);
+  r = sbv_dns_record_parse (d, len);
+  g_assert_cmpuint (r->timestamp, ==, 0);
+  sbv_dns_record_free (r);
+
+  g_assert_null (sbv_dns_record_with_stamp (NULL, 1, 1));
+  g_bytes_unref (stat);
+  g_bytes_unref (dyn);
+  g_bytes_unref (raw);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -418,5 +453,6 @@ main (int argc, char *argv[])
   g_test_add_func ("/dns/soa-build",       test_soa_build);
   g_test_add_func ("/dns/reverse-target", test_reverse_target);
   g_test_add_func ("/dns/soa-replace", test_soa_replace);
+  g_test_add_func ("/dns/with-stamp", test_with_stamp);
   return g_test_run ();
 }

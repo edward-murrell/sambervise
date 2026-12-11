@@ -538,6 +538,24 @@ sbv_dns_value_hint (guint16 type, const char *sample)
   }
 }
 
+GBytes *
+sbv_dns_record_with_stamp (GBytes *raw, guint32 serial, guint32 timestamp)
+{
+  gsize         len = 0;
+  const guint8 *src = raw ? g_bytes_get_data (raw, &len) : NULL;
+  if (!src || len < HDR_LEN) return NULL;
+  guint8 *d = g_memdup2 (src, len);
+  put_le32 (d + 8, serial);
+  put_le32 (d + 20, timestamp);
+  return g_bytes_new_take (d, len);
+}
+
+guint32
+sbv_dns_timestamp_now (void)
+{
+  return (guint32) ((g_get_real_time () / G_USEC_PER_SEC + 11644473600LL) / 3600);
+}
+
 gboolean
 sbv_dns_soa_serial (GBytes *raw, guint32 *serial)
 {

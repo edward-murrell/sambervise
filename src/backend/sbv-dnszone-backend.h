@@ -115,14 +115,17 @@ void       sbv_dns_record_add_async    (SbvConnection       *conn,
                                         gpointer             user_data);
 
 /* Replaces `old` on the name at `node_dn` with a new value and TTL of
- * the same type. Fails if `old` has changed on the DC since it was
- * read. */
+ * the same type. `dynamic` is -1 to keep the record dynamic or static as
+ * it was, 0 to make it static, or 1 to make it dynamic. A dynamic record
+ * can be scavenged when the zone ages records. Fails if `old` has
+ * changed on the DC since it was read. */
 void       sbv_dns_record_update_async (SbvConnection       *conn,
                                         const char          *zone_dn,
                                         const char          *node_dn,
                                         SbvDnsRecord        *old,
                                         const char          *value,
                                         guint32              ttl,
+                                        gint                 dynamic,
                                         GCancellable        *cancellable,
                                         GAsyncReadyCallback  callback,
                                         gpointer             user_data);

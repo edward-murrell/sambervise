@@ -240,9 +240,14 @@ on_move_clicked (GtkButton *btn, gpointer user_data)
     char *parent_dn = g_strdup (sbv_ou_get_dn (ou));
     SbvMoveCallback cb = ctx->callback;
     gpointer        ud = ctx->user_data;
+    GDestroyNotify  ud_free = ctx->user_data_free;
     SbvConnection  *conn = g_object_ref (ctx->conn);
+    /* Destroying the window would free `ud`, so free it here after the
+     * callback instead. */
+    ctx->user_data_free = NULL;
     gtk_window_destroy (ctx->window);
     if (cb) cb (conn, parent_dn, ud);
+    if (ud_free) ud_free (ud);
     g_object_unref (conn);
     g_free (parent_dn);
     return;
@@ -425,6 +430,19 @@ sbv_move_dialog_pick (GtkWindow       *parent,
 {
   show_dialog (parent, conn, MODE_PICK, NULL, label, NULL,
                callback, user_data, NULL);
+}
+
+void
+sbv_move_dialog_choose (GtkWindow       *parent,
+                        SbvConnection   *conn,
+                        const char      *label,
+                        const char      *preselect,
+                        SbvMoveCallback  callback,
+                        gpointer         user_data,
+                        GDestroyNotify   user_data_free)
+{
+  show_dialog (parent, conn, MODE_CHOOSE, NULL, label, preselect,
+               callback, user_data, user_data_free);
 }
 
 /* Picker result for a container field: write the DN into the entry. */

@@ -3,6 +3,7 @@
 #include "../model/sbv-idmap-record.h"
 #include "../sbv-error.h"
 #include "sbv-dn.h"
+#include "sbv-idmap-hints.h"
 
 #include <ldap.h>
 #include <lber.h>
@@ -335,6 +336,9 @@ set_group_unix_thread (GTask *task, gpointer source, gpointer task_data,
   }
 
   int rc = ldap_modify_ext_s (ld, d->dn, mods, NULL, NULL);
+  if (rc == LDAP_SUCCESS && d->gid_number >= 0)
+    sbv_idmap_hints_raise_next_locked (ld, sbv_connection_get_base_dn (conn),
+                                       "msSFU30MaxGidNumber", d->gid_number);
   sbv_connection_release_ldap (conn);
 
   if (rc != LDAP_SUCCESS)

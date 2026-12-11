@@ -79,6 +79,18 @@ void           sbv_idmap_hints_read_dc        (struct ldap    *ld,
                                                 int             timeout_s,
                                                 SbvIdmapHints  *hints);
 
+/* Keeps ADUC's next-ID value ahead of an ID that was just saved. For each
+ * entry under CN=ypservers,CN=ypServ30,CN=RpcServices,CN=System,<base>
+ * whose `attr` (msSFU30MaxUidNumber or msSFU30MaxGidNumber) is at or
+ * below `used`, sets it to `used` + 1. Never lowers it, and does nothing
+ * where the value isn't set. A failure is only logged, since the ID
+ * itself was saved. `ld` is a bound handle, which the caller holds the
+ * lock for. */
+void           sbv_idmap_hints_raise_next_locked (struct ldap *ld,
+                                                  const char  *base_dn,
+                                                  const char  *attr,
+                                                  gint64       used);
+
 /* Describes the record state in one line for the user, such as
  * "rid, 10000–999999" or "Invalid: the backend is missing.". Returns
  * NULL when the domain has no record. Caller frees. */
