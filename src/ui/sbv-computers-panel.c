@@ -2,6 +2,7 @@
 #include "../model/sbv-attr-format.h"
 #include "sbv-message-dialog.h"
 #include "sbv-move-dialog.h"
+#include "sbv-security-dialog.h"
 #include "sbv-member-of.h"
 #include "sbv-bulk-ui.h"
 #include "../backend/sbv-bulk.h"
@@ -1104,6 +1105,20 @@ on_move_clicked (GtkButton *btn, gpointer user_data)
                         on_moved, self);
 }
 
+/* "Permissions…" button beside the DN: shows who can read and change the
+ * selected computer. */
+static void
+on_permissions_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvComputersPanel *self = SBV_COMPUTERS_PANEL (user_data);
+  if (!self->conn || !self->selected_computer) return;
+  GtkWidget *parent = gtk_widget_get_ancestor (GTK_WIDGET (self), GTK_TYPE_WINDOW);
+  sbv_security_dialog_show (parent ? GTK_WINDOW (parent) : NULL, self->conn,
+                            sbv_computer_get_dn (self->selected_computer),
+                            sbv_computer_get_sam (self->selected_computer));
+}
+
 /* ── Bulk actions (R8) ──────────────────────────────────────────────────── */
 
 /* State for one bulk run. Holds a ref on the panel until it finishes. */
@@ -1557,6 +1572,10 @@ sbv_computers_panel_init (SbvComputersPanel *self)
       gtk_widget_set_tooltip_text (move_btn, "Move to another OU or container");
       g_signal_connect (move_btn, "clicked", G_CALLBACK (on_move_clicked), self);
       gtk_box_append (GTK_BOX (dn_box), move_btn);
+      GtkWidget *perm_btn = gtk_button_new_with_label ("Permissions…");
+      gtk_widget_set_tooltip_text (perm_btn, "Show who can read and change this computer");
+      g_signal_connect (perm_btn, "clicked", G_CALLBACK (on_permissions_clicked), self);
+      gtk_box_append (GTK_BOX (dn_box), perm_btn);
       gtk_box_append (GTK_BOX (form), make_field_row ("DN", dn_box));
     }
 

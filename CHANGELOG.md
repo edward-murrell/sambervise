@@ -5,6 +5,18 @@ All notable changes to Sambervise are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- A Permissions… button on users, groups, computers, contacts, OUs and
+  Raw LDAP entries shows who can read and change the object. It lists
+  the owner, whether the object takes permissions from its parent, and
+  each allow and deny entry with the account, the rights and the
+  objects it applies to. Entries set on the object and inherited
+  entries are listed apart, and a search box filters them. Accounts,
+  attributes, object classes and extended rights such as Reset Password
+  show by name. The view is read-only.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

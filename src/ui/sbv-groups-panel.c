@@ -2,6 +2,7 @@
 #include "../model/sbv-attr-format.h"
 #include "sbv-message-dialog.h"
 #include "sbv-move-dialog.h"
+#include "sbv-security-dialog.h"
 #include "sbv-create-group-dialog.h"
 #include "../backend/sbv-groups-backend.h"
 #include "../backend/sbv-users-backend.h"
@@ -1565,6 +1566,20 @@ on_move_clicked (GtkButton *btn, gpointer user_data)
                         on_moved, self);
 }
 
+/* "Permissions…" button beside the DN: shows who can read and change the
+ * selected group. */
+static void
+on_permissions_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvGroupsPanel *self = SBV_GROUPS_PANEL (user_data);
+  if (!self->conn || !self->selected_group) return;
+  GtkWidget *parent = gtk_widget_get_ancestor (GTK_WIDGET (self), GTK_TYPE_WINDOW);
+  sbv_security_dialog_show (parent ? GTK_WINDOW (parent) : NULL, self->conn,
+                            sbv_group_get_dn (self->selected_group),
+                            sbv_group_get_sam (self->selected_group));
+}
+
 /* ── GObject init ───────────────────────────────────────────────────────── */
 
 static void
@@ -1705,6 +1720,10 @@ sbv_groups_panel_init (SbvGroupsPanel *self)
       gtk_widget_set_tooltip_text (move_btn, "Move to another OU or container");
       g_signal_connect (move_btn, "clicked", G_CALLBACK (on_move_clicked), self);
       gtk_box_append (GTK_BOX (dn_row), move_btn);
+      GtkWidget *perm_btn = gtk_button_new_with_label ("Permissions…");
+      gtk_widget_set_tooltip_text (perm_btn, "Show who can read and change this group");
+      g_signal_connect (perm_btn, "clicked", G_CALLBACK (on_permissions_clicked), self);
+      gtk_box_append (GTK_BOX (dn_row), perm_btn);
       gtk_box_append (GTK_BOX (detail_box), dn_row);
     }
     gtk_box_append (GTK_BOX (detail_box),

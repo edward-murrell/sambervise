@@ -181,10 +181,20 @@ Bug fixes ship as a patch bump.
   which adds a libsmbclient dependency.
 - Editing policy contents stays with `samba-tool gpo` and Windows GPMC.
 
-### R17. Object security and delegation  *(open)*
-- View and edit `nTSecurityDescriptor`. Needs the SD_FLAGS control,
-  SDDL or binary parsing, and an ACL editor.
-- First cut: read-only effective-permissions view.
+### R17. Object security and delegation  *(in progress)*
+- Phase 1 done: a read-only Permissions view on users, groups,
+  computers, contacts, OUs and Raw LDAP entries. It reads
+  `nTSecurityDescriptor` with the SD_FLAGS control (owner, group and
+  DACL), parses the binary form and names SIDs and object GUIDs.
+- Phase 2: edit the entries set on an object and turn inheritance on or
+  off. Write the DACL only, keep canonical order, confirm with a list of
+  changes, and refuse a change that removes Domain Admins' or SYSTEM's
+  right to change permissions.
+- Phase 3: a delegation wizard for OUs with common tasks, such as
+  resetting passwords and managing group members.
+- Phase 4: effective permissions for a chosen account, from its
+  `tokenGroups` and the DACL.
+- Out of scope: audit entries (the SACL) and changing the owner.
 
 ### R18. Recycle Bin support  *(done after 0.16.0)*
 - Done: Deleted Objects page (`backend/sbv-deleted-backend.c`,

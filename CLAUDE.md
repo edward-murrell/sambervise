@@ -77,6 +77,7 @@ tests/
 - `backend/sbv-dnszone-backend.c` — AD-integrated DNS over LDAP: list zones and records, add, edit and delete records, create and delete zones. Each change raises the zone's SOA serial
 - `backend/sbv-repl-backend.c` — read-only replication status: the connected DC's `repsFrom` and `repsTo` links for each partition, with partner names from the NTDS Settings objects
 - `backend/sbv-deleted-backend.c` — lists `CN=Deleted Objects,<base>` with the show-deleted control, reports whether the Recycle Bin is on, and restores an object to a container (disabling recycled accounts)
+- `backend/sbv-security-backend.c` — reads `nTSecurityDescriptor` with the SD_FLAGS control (owner, group and DACL) and resolves SIDs with `<SID=…>` searches. Schema and extended right GUID names are read once per connection and kept on the `SbvConnection`
 - `backend/sbv-dn.c` — pure DN string helpers (RFC 4514 escaping, split at unescaped comma, ancestry, display path) and RFC 4515 filter value escaping; no LDAP handle
 - `backend/sbv-idmap-hints.c` — discovers POSIX UID/GID range hints. `SbvIdmapHints` struct merges per-profile range config (from `connections.ini`) with DC values read from `CN=<NIS domain>,CN=ypservers,CN=ypServ30,CN=RpcServices,CN=System,<base>` (`msSFU30MaxUidNumber`/`msSFU30MaxGidNumber`, as ADUC's UNIX Attributes tab writes them) and hostadmin's ID mapping record at `CN=hostadmin-idmap,CN=System,<base>`. The record's range applies when the profile sets none. Used by UID/GID collision checks, Suggest and the rid-domain notes.
 
@@ -93,6 +94,7 @@ tests/
 - `model/sbv-attr-format.c` — readable forms of raw attribute values: SID and GUID decoding, notes for timestamps and intervals
 - `model/sbv-repl.c` — decodes `repsFrom`/`repsTo` blobs (MS-DRSR), error code text and partition labels
 - `model/sbv-deleted.c` — `SbvDeletedObject` plain struct, kind from objectClass, and removing the `\nDEL:<guid>` from a deleted object's name
+- `model/sbv-security.c` — parses self-relative security descriptors and ACEs (MS-DTYP), names well-known SIDs, and turns access masks and inherit flags into readable text
 - `model/sbv-site.c` — `SbvSite` and `SbvSubnet` plain structs, plus subnet normalising, site name checks and sorting
 
 ### Authentication

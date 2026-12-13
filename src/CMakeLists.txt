@@ -42,6 +42,7 @@ add_executable(sambervise
     model/sbv-mail.c
     model/sbv-repl.c
     model/sbv-deleted.c
+    model/sbv-security.c
     model/sbv-attr-format.c
     backend/sbv-connection.c
     backend/sbv-dns.c
@@ -65,6 +66,7 @@ add_executable(sambervise
     backend/sbv-sites-backend.c
     backend/sbv-repl-backend.c
     backend/sbv-deleted-backend.c
+    backend/sbv-security-backend.c
     ui/sbv-window.c
     ui/sbv-connect-dialog.c
     ui/sbv-password-dialog.c
@@ -86,6 +88,7 @@ add_executable(sambervise
     ui/sbv-sites-panel.c
     ui/sbv-repl-panel.c
     ui/sbv-deleted-panel.c
+    ui/sbv-security-dialog.c
     ui/sbv-site-dialog.c
     ui/sbv-create-ou-dialog.c
     ui/sbv-move-dialog.c

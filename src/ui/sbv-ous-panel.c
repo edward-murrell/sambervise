@@ -3,6 +3,7 @@
 #include "sbv-ou-row.h"
 #include "sbv-create-ou-dialog.h"
 #include "sbv-move-dialog.h"
+#include "sbv-security-dialog.h"
 #include "../backend/sbv-ou-backend.h"
 #include "../backend/sbv-dn.h"
 #include "../model/sbv-ou.h"
@@ -310,6 +311,19 @@ on_move_clicked (GtkButton *btn, gpointer user_data)
                         sbv_ou_get_dn (self->selected_ou),
                         sbv_ou_get_name (self->selected_ou),
                         on_ou_moved, self);
+}
+
+/* "Permissions…" button: shows who can read and change the selected OU
+ * or container. Works on the domain root and system containers too. */
+static void
+on_permissions_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvOusPanel *self = SBV_OUS_PANEL (user_data);
+  if (!self->selected_ou || !self->conn) return;
+  sbv_security_dialog_show (panel_window (self), self->conn,
+                            sbv_ou_get_dn (self->selected_ou),
+                            sbv_ou_get_name (self->selected_ou));
 }
 
 /* ── Delete ─────────────────────────────────────────────────────────────── */
@@ -623,6 +637,10 @@ build_detail_form (SbvOusPanel *self)
     self->move_btn = gtk_button_new_with_label ("Move…");
     g_signal_connect (self->move_btn, "clicked", G_CALLBACK (on_move_clicked), self);
     gtk_box_append (GTK_BOX (loc), self->move_btn);
+    GtkWidget *perm_btn = gtk_button_new_with_label ("Permissions…");
+    gtk_widget_set_tooltip_text (perm_btn, "Show who can read and change this container");
+    g_signal_connect (perm_btn, "clicked", G_CALLBACK (on_permissions_clicked), self);
+    gtk_box_append (GTK_BOX (loc), perm_btn);
     gtk_box_append (GTK_BOX (form), make_field_row ("Parent", loc));
   }
 

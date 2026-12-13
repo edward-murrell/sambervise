@@ -1,6 +1,7 @@
 #include "sbv-ldap-panel.h"
 #include "../backend/sbv-ldap-browse.h"
 #include "../backend/sbv-queries.h"
+#include "sbv-security-dialog.h"
 #include "../model/sbv-ldap-node.h"
 #include "../model/sbv-attr-format.h"
 
@@ -883,6 +884,19 @@ on_search_stopped (GtkSearchEntry *e, gpointer user_data)
   gtk_stack_set_visible_child_name (GTK_STACK (self->left_stack), "tree");
 }
 
+/* "Permissions…" button beside the DN: shows who can read and change the
+ * loaded entry. */
+static void
+on_permissions_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvLdapPanel *self = SBV_LDAP_PANEL (user_data);
+  if (!self->conn || !self->loaded_dn) return;
+  GtkWidget *parent = gtk_widget_get_ancestor (GTK_WIDGET (self), GTK_TYPE_WINDOW);
+  sbv_security_dialog_show (parent ? GTK_WINDOW (parent) : NULL, self->conn,
+                            self->loaded_dn, NULL);
+}
+
 /* ── Saved filters ─────────────────────────────────────────────────────── */
 
 static void rebuild_queries (SbvLdapPanel *self);
@@ -1359,7 +1373,16 @@ sbv_ldap_panel_init (SbvLdapPanel *self)
     gtk_label_set_selectable (GTK_LABEL (self->detail_dn), TRUE);
     gtk_label_set_ellipsize (GTK_LABEL (self->detail_dn), PANGO_ELLIPSIZE_MIDDLE);
     gtk_widget_add_css_class (self->detail_dn, "monospace");
-    gtk_box_append (GTK_BOX (detail_box), self->detail_dn);
+    {
+      GtkWidget *dn_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+      gtk_widget_set_hexpand (self->detail_dn, TRUE);
+      gtk_box_append (GTK_BOX (dn_box), self->detail_dn);
+      GtkWidget *perm_btn = gtk_button_new_with_label ("Permissions…");
+      gtk_widget_set_tooltip_text (perm_btn, "Show who can read and change this entry");
+      g_signal_connect (perm_btn, "clicked", G_CALLBACK (on_permissions_clicked), self);
+      gtk_box_append (GTK_BOX (dn_box), perm_btn);
+      gtk_box_append (GTK_BOX (detail_box), dn_box);
+    }
 
     gtk_box_append (GTK_BOX (detail_box),
                     gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));

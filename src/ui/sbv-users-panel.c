@@ -2,6 +2,7 @@
 #include "../model/sbv-attr-format.h"
 #include "sbv-message-dialog.h"
 #include "sbv-move-dialog.h"
+#include "sbv-security-dialog.h"
 #include "sbv-member-of.h"
 #include "sbv-bulk-ui.h"
 #include "../backend/sbv-bulk.h"
@@ -1751,6 +1752,20 @@ on_move_clicked (GtkButton *btn, gpointer user_data)
                         on_moved, self);
 }
 
+/* "Permissions…" button beside the DN: shows who can read and change the
+ * selected user. */
+static void
+on_permissions_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  SbvUsersPanel *self = SBV_USERS_PANEL (user_data);
+  if (!self->conn || !self->selected_user) return;
+  GtkWidget *parent = gtk_widget_get_ancestor (GTK_WIDGET (self), GTK_TYPE_WINDOW);
+  sbv_security_dialog_show (parent ? GTK_WINDOW (parent) : NULL, self->conn,
+                            sbv_user_get_dn (self->selected_user),
+                            sbv_user_get_sam (self->selected_user));
+}
+
 /* ── Bulk actions (R8) ──────────────────────────────────────────────────── */
 
 /* State for one bulk run. Holds a ref on the panel until it finishes. */
@@ -2299,6 +2314,10 @@ sbv_users_panel_init (SbvUsersPanel *self)
       gtk_widget_set_tooltip_text (move_btn, "Move to another OU or container");
       g_signal_connect (move_btn, "clicked", G_CALLBACK (on_move_clicked), self);
       gtk_box_append (GTK_BOX (dn_box), move_btn);
+      GtkWidget *perm_btn = gtk_button_new_with_label ("Permissions…");
+      gtk_widget_set_tooltip_text (perm_btn, "Show who can read and change this user");
+      g_signal_connect (perm_btn, "clicked", G_CALLBACK (on_permissions_clicked), self);
+      gtk_box_append (GTK_BOX (dn_box), perm_btn);
       GtkWidget *copy_btn = gtk_button_new_with_label ("Copy…");
       gtk_widget_set_tooltip_text (copy_btn,
         "Create a new user with this user's groups, container, profile paths "
