@@ -1,3 +1,10 @@
+sambervise (0.18.0) unstable; urgency=medium
+
+  * Add a read-only Permissions view for users, groups, computers,
+    contacts, OUs and Raw LDAP entries.
+
+ -- Edward Murrell <edward@murrell.co.nz>  Sun, 13 Dec 2026 11:27:28 +1100
+
 sambervise (0.17.0) unstable; urgency=medium
 
   * Add a Deleted Objects page that restores deleted objects.

@@ -55,6 +55,10 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/au.com.codefoundation
 %{_docdir}/%{name}/CHANGELOG.md
 
 %changelog
+* Sun Dec 13 2026 Edward Murrell <edward@murrell.co.nz> - 0.18.0-1
+- Add a read-only Permissions view for users, groups, computers,
+  contacts, OUs and Raw LDAP entries.
+
 * Fri Dec 11 2026 Edward Murrell <edward@murrell.co.nz> - 0.17.0-1
 - Add a Deleted Objects page that restores deleted objects.
 - DNS: make a record dynamic or static. Edits keep it as it was.
